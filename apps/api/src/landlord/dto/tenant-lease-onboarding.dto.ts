@@ -216,6 +216,12 @@ export class CreateTenantLeaseOnboardingInput {
   lease!: TenantLeaseOfferTermsInput;
 }
 
+export class CreateTenantLeaseAmendmentInput {
+  @ValidateNested()
+  @Type(() => TenantLeaseOfferTermsInput)
+  lease!: TenantLeaseOfferTermsInput;
+}
+
 export class TenantLeaseReviewInput {
   @IsEnum(TenantLeaseReviewAction)
   response!: TenantLeaseReviewAction;

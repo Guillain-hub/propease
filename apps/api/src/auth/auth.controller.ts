@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Logger,
+  Patch,
   Post,
   Query,
   Req,
@@ -22,12 +23,16 @@ import { RegisterDto } from './dto/register.dto.js';
 import { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { GoogleAuthStartDto } from './dto/google-auth-start.dto.js';
+import { ChangePasswordDto } from './dto/change-password.dto.js';
+import { RequestEmailLoginCodeDto } from './dto/request-email-login-code.dto.js';
+import { VerifyEmailLoginCodeDto } from './dto/verify-email-login-code.dto.js';
 import type { AccessTokenClaims } from './auth.types.js';
-import type { AuthTokens } from './auth.service.js';
+import type { AuthAccountProfile, AuthTokens } from './auth.service.js';
 
 const accessCookie = 'access_token';
 const refreshCookie = 'refresh_token';
 const googleStateCookie = 'google_oauth_state';
+const googleFlowCookie = 'google_oauth_flow';
 type RequestWithCookies = Request & {
   cookies?: Record<string, string | undefined>;
 };
@@ -64,6 +69,60 @@ export class AuthController {
     return { user: tokens.user };
   }
 
+  @Post('tenant-login')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  async tenantLogin(
+    @Res({ passthrough: true }) response: Response,
+    @Body() input: LoginDto,
+  ): Promise<{ user: AuthTokens['user'] }> {
+    const tokens = await this.auth.loginTenant(input);
+    this.setCookies(response, tokens);
+    return { user: tokens.user };
+  }
+
+  @Post('email-code/request')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  requestEmailLoginCode(@Body() input: RequestEmailLoginCodeDto) {
+    return this.auth.requestEmailLoginCode(input.email);
+  }
+
+  @Post('email-code/verify')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  async verifyEmailLoginCode(
+    @Body() input: VerifyEmailLoginCodeDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ user: AuthTokens['user'] }> {
+    const tokens = await this.auth.verifyEmailLoginCode(input.email, input.code);
+    this.setCookies(response, tokens);
+    return { user: tokens.user };
+  }
+
+  @Post('tenant-login/request-code')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  requestTenantLoginCode(@Body() input: RequestEmailLoginCodeDto) {
+    return this.auth.requestEmailLoginCode(input.email, true);
+  }
+
+  @Post('tenant-login/verify-code')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  async verifyTenantLoginCode(
+    @Body() input: VerifyEmailLoginCodeDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ user: AuthTokens['user'] }> {
+    const tokens = await this.auth.verifyEmailLoginCode(
+      input.email,
+      input.code,
+      true,
+    );
+    this.setCookies(response, tokens);
+    return { user: tokens.user };
+  }
+
   @Post('google/start')
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
@@ -73,6 +132,13 @@ export class AuthController {
   ): Promise<{ authorizationUrl: string }> {
     const result = await this.auth.createGoogleAuthorizationUrl(input);
     response.cookie(googleStateCookie, result.stateCookie, {
+      httpOnly: true,
+      secure: this.config.get<string>('NODE_ENV') === 'production',
+      sameSite: 'lax',
+      path: '/api/v1/auth/google',
+      maxAge: 5 * 60 * 1000,
+    });
+    response.cookie(googleFlowCookie, input.flow, {
       httpOnly: true,
       secure: this.config.get<string>('NODE_ENV') === 'production',
       sameSite: 'lax',
@@ -97,23 +163,66 @@ export class AuthController {
       path: '/api/v1/auth/google',
     };
     response.clearCookie(googleStateCookie, cookieOptions);
+    response.clearCookie(googleFlowCookie, cookieOptions);
 
     try {
-      if (providerError || !code || !state) {
+      if (providerError) {
+        const fallbackFlow = await this.auth.getGoogleEmailFallbackFlow(
+          providerError,
+          state,
+          request.cookies?.[googleStateCookie],
+        );
+        if (fallbackFlow) {
+          response.redirect(
+            302,
+            this.auth.frontendUrl(
+              fallbackFlow === 'tenant'
+                ? '/tenant-login?googleFallback=otp'
+                : '/login?googleFallback=otp',
+            ),
+          );
+          return;
+        }
         throw new Error('Google sign-in was not completed');
       }
-      const tokens = await this.auth.authenticateWithGoogle(
+      if (!code || !state) {
+        throw new Error('Google sign-in was not completed');
+      }
+      const result = await this.auth.authenticateWithGoogle(
         code,
         state,
         request.cookies?.[googleStateCookie],
       );
-      this.setCookies(response, tokens);
-      response.redirect(302, this.auth.frontendUrl('/dashboard'));
+      if ('linkRequired' in result) {
+        const path = result.tenantFlow ? '/tenant-login' : '/login';
+        const query = new URLSearchParams({
+          googleLink: 'required',
+          email: result.email,
+        });
+        response.redirect(
+          302,
+          this.auth.frontendUrl(`${path}?${query.toString()}`),
+        );
+        return;
+      }
+      this.setCookies(response, result);
+      response.redirect(
+        302,
+        this.auth.frontendUrl(
+          request.cookies?.[googleFlowCookie] === 'tenant'
+            ? '/auth-redirect?flow=tenant'
+            : '/auth-redirect',
+        ),
+      );
     } catch {
       this.logger.warn('Google sign-in failed; redirecting to the login page');
       response.redirect(
         302,
-        this.auth.frontendUrl('/login?authError=google'),
+        this.auth.frontendUrl(
+          request.cookies?.[googleFlowCookie] === 'tenant'
+            ? '/tenant-login?authError=google'
+            : '/login?authError=google',
+        ),
       );
     }
   }
@@ -163,8 +272,23 @@ export class AuthController {
   @UseGuards(JwtAccessGuard)
   async me(
     @CurrentUser() user: AccessTokenClaims,
-  ): Promise<{ user: AuthTokens['user'] }> {
+  ): Promise<{ user: AuthAccountProfile }> {
     return { user: await this.auth.getUser(user.sub) };
+  }
+
+  @Patch('password')
+  @UseGuards(JwtAccessGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  changePassword(
+    @CurrentUser() user: AccessTokenClaims,
+    @Body() input: ChangePasswordDto,
+  ) {
+    return this.auth.changePassword(
+      user.sub,
+      user.sid,
+      input.currentPassword,
+      input.newPassword,
+    );
   }
 
   private setCookies(

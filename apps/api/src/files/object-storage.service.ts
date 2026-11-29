@@ -35,8 +35,17 @@ export class ObjectStorageService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {
+    const endpoint = this.config.get<string>('S3_ENDPOINT');
+    const accessKeyId = this.config.get<string>('S3_ACCESS_KEY_ID');
+    const secretAccessKey = this.config.get<string>('S3_SECRET_ACCESS_KEY');
     this.client = new S3Client({
-      region: this.config.getOrThrow<string>('AWS_REGION'),
+      region:
+        this.config.get<string>('S3_REGION') ??
+        this.config.getOrThrow<string>('AWS_REGION'),
+      ...(endpoint ? { endpoint, forcePathStyle: true } : {}),
+      ...(accessKeyId && secretAccessKey
+        ? { credentials: { accessKeyId, secretAccessKey } }
+        : {}),
     });
   }
 
@@ -44,6 +53,34 @@ export class ObjectStorageService {
     organisationId: string,
     userId: string,
     input: CreateUploadDto,
+  ): Promise<{ fileId: string; uploadUrl: string; expiresIn: number }> {
+    return this.issueUploadUrl(organisationId, userId, input);
+  }
+
+  async createTenantMaintenanceUploadUrl(
+    organisationId: string,
+    accessId: string,
+    input: CreateUploadDto,
+  ): Promise<{ fileId: string; uploadUrl: string; expiresIn: number }> {
+    if (!input.mimeType.startsWith('image/')) {
+      throw new BadRequestException('Maintenance attachments must be images');
+    }
+    return this.issueUploadUrl(organisationId, null, input, accessId);
+  }
+
+  async createTenantPortalUploadUrl(
+    organisationId: string,
+    accessId: string,
+    input: CreateUploadDto,
+  ): Promise<{ fileId: string; uploadUrl: string; expiresIn: number }> {
+    return this.issueUploadUrl(organisationId, null, input, accessId);
+  }
+
+  private async issueUploadUrl(
+    organisationId: string,
+    userId: string | null,
+    input: CreateUploadDto,
+    tenantMaintenanceAccessId?: string,
   ): Promise<{ fileId: string; uploadUrl: string; expiresIn: number }> {
     if (!allowedMimeTypes.has(input.mimeType)) {
       throw new BadRequestException('This file type is not supported');
@@ -70,17 +107,20 @@ export class ObjectStorageService {
           fileName,
           mimeType: input.mimeType,
           sizeBytes: BigInt(input.sizeBytes),
+          tenantMaintenanceAccessId,
         },
       });
-      await transaction.auditLog.create({
-        data: {
-          organisationId,
-          userId,
-          action: 'file.upload_requested',
-          entityType: 'file',
-          entityId: fileId,
-        },
-      });
+      if (userId) {
+        await transaction.auditLog.create({
+          data: {
+            organisationId,
+            userId,
+            action: 'file.upload_requested',
+            entityType: 'file',
+            entityId: fileId,
+          },
+        });
+      }
     });
 
     const uploadUrl = await getSignedUrl(
@@ -102,8 +142,38 @@ export class ObjectStorageService {
     userId: string,
     fileId: string,
   ): Promise<{ fileId: string; status: 'UPLOADED' }> {
+    return this.finishUpload(organisationId, userId, fileId);
+  }
+
+  async completeTenantMaintenanceUpload(
+    organisationId: string,
+    accessId: string,
+    fileId: string,
+  ): Promise<{ fileId: string; status: 'UPLOADED' }> {
+    return this.finishUpload(organisationId, null, fileId, accessId);
+  }
+
+  async completeTenantPortalUpload(
+    organisationId: string,
+    accessId: string,
+    fileId: string,
+  ): Promise<{ fileId: string; status: 'UPLOADED' }> {
+    return this.finishUpload(organisationId, null, fileId, accessId);
+  }
+
+  private async finishUpload(
+    organisationId: string,
+    userId: string | null,
+    fileId: string,
+    tenantMaintenanceAccessId?: string,
+  ): Promise<{ fileId: string; status: 'UPLOADED' }> {
     const file = await this.prisma.storedFile.findFirst({
-      where: { id: fileId, organisationId, uploadStatus: 'PENDING' },
+      where: {
+        id: fileId,
+        organisationId,
+        uploadStatus: 'PENDING',
+        ...(tenantMaintenanceAccessId ? { tenantMaintenanceAccessId } : {}),
+      },
     });
     if (!file) {
       throw new NotFoundException('Pending file upload was not found');
@@ -130,15 +200,17 @@ export class ObjectStorageService {
           where: { id: file.id },
           data: { uploadStatus: 'FAILED' },
         });
-        await transaction.auditLog.create({
-          data: {
-            organisationId,
-            userId,
-            action: 'file.upload_rejected',
-            entityType: 'file',
-            entityId: file.id,
-          },
-        });
+        if (userId) {
+          await transaction.auditLog.create({
+            data: {
+              organisationId,
+              userId,
+              action: 'file.upload_rejected',
+              entityType: 'file',
+              entityId: file.id,
+            },
+          });
+        }
       });
       throw new BadRequestException('Uploaded file does not match its declared details');
     }
@@ -148,17 +220,46 @@ export class ObjectStorageService {
         where: { id: file.id },
         data: { uploadStatus: 'UPLOADED' },
       });
-      await transaction.auditLog.create({
-        data: {
-          organisationId,
-          userId,
-          action: 'file.uploaded',
-          entityType: 'file',
-          entityId: file.id,
-        },
-      });
+      if (userId) {
+        await transaction.auditLog.create({
+          data: {
+            organisationId,
+            userId,
+            action: 'file.uploaded',
+            entityType: 'file',
+            entityId: file.id,
+          },
+        });
+      }
     });
     return { fileId: file.id, status: 'UPLOADED' };
+  }
+
+  async createTenantMaintenanceDownloadUrl(
+    organisationId: string,
+    fileId: string,
+  ): Promise<{ downloadUrl: string; expiresIn: number }> {
+    const file = await this.prisma.storedFile.findFirst({
+      where: { id: fileId, organisationId, uploadStatus: 'UPLOADED' },
+      select: { storageKey: true, fileName: true },
+    });
+    if (!file) throw new NotFoundException('Uploaded file was not found');
+    const bucket = this.config.get<string>('S3_BUCKET');
+    if (!bucket) {
+      throw new Error(
+        'S3_BUCKET must be configured before file downloads are enabled',
+      );
+    }
+    const downloadUrl = await getSignedUrl(
+      this.client,
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: file.storageKey,
+        ResponseContentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+      }),
+      { expiresIn: downloadUrlLifetimeSeconds },
+    );
+    return { downloadUrl, expiresIn: downloadUrlLifetimeSeconds };
   }
 
   async createDownloadUrl(
@@ -236,6 +337,18 @@ export class ObjectStorageService {
                     },
                   },
                 },
+                {
+                  tenantProfilePhotos: {
+                    some: {
+                      organisationId,
+                      tenancies: {
+                        some: {
+                          unit: { property: assignedProperty },
+                        },
+                      },
+                    },
+                  },
+                },
               ],
             }
           : role === MembershipRole.ACCOUNTANT
@@ -265,20 +378,49 @@ export class ObjectStorageService {
                       some: { organisationId },
                     },
                   },
+                  {
+                    tenantProfilePhotos: {
+                      some: { organisationId },
+                    },
+                  },
                 ],
               }
             : {}),
         ...(preview
           ? {
-              mimeType: { startsWith: 'image/' },
-              propertyPhotos: {
-                some: {
-                  organisationId,
-                  ...(role === MembershipRole.MANAGER
-                    ? { assignments: { some: { userId } } }
-                    : {}),
+              AND: [
+                { mimeType: { startsWith: 'image/' } },
+                {
+                  OR: [
+                    {
+                      propertyPhotos: {
+                        some: {
+                          organisationId,
+                          ...(role === MembershipRole.MANAGER
+                            ? { assignments: { some: { userId } } }
+                            : {}),
+                        },
+                      },
+                    },
+                    {
+                      tenantProfilePhotos: {
+                        some: {
+                          organisationId,
+                          ...(role === MembershipRole.MANAGER
+                            ? {
+                                tenancies: {
+                                  some: {
+                                    unit: { property: assignedProperty },
+                                  },
+                                },
+                              }
+                            : {}),
+                        },
+                      },
+                    },
+                  ],
                 },
-              },
+              ],
             }
           : {}),
       },

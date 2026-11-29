@@ -43,6 +43,47 @@ export function validateEnvironment(
   if (!["development", "test", "production"].includes(String(nodeEnv))) {
     throw new Error("NODE_ENV must be development, test, or production");
   }
+  const s3Endpoint =
+    typeof environment.S3_ENDPOINT === "string"
+      ? environment.S3_ENDPOINT.trim()
+      : "";
+  const s3AccessKeyId =
+    typeof environment.S3_ACCESS_KEY_ID === "string"
+      ? environment.S3_ACCESS_KEY_ID.trim()
+      : "";
+  const s3SecretAccessKey =
+    typeof environment.S3_SECRET_ACCESS_KEY === "string"
+      ? environment.S3_SECRET_ACCESS_KEY.trim()
+      : "";
+  if (Boolean(s3AccessKeyId) !== Boolean(s3SecretAccessKey)) {
+    throw new Error(
+      "S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be configured together",
+    );
+  }
+  if (s3Endpoint && (!s3AccessKeyId || !s3SecretAccessKey)) {
+    throw new Error(
+      "S3_ENDPOINT requires S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY",
+    );
+  }
+  if (s3Endpoint) {
+    try {
+      const endpoint = new URL(s3Endpoint);
+      if (
+        (endpoint.protocol !== "https:" &&
+          !(nodeEnv !== "production" && endpoint.protocol === "http:")) ||
+        endpoint.username ||
+        endpoint.password ||
+        endpoint.search ||
+        endpoint.hash
+      ) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error(
+        "S3_ENDPOINT must be a valid HTTPS URL (HTTP is allowed only outside production)",
+      );
+    }
+  }
 
   const origins = String(environment.APP_ORIGINS ?? "http://localhost:3000")
     .split(",")
@@ -54,14 +95,39 @@ export function validateEnvironment(
         const url = new URL(origin);
         return (
           url.origin !== origin ||
-          (url.protocol !== "http:" && url.protocol !== "https:")
+          (url.protocol !== "http:" && url.protocol !== "https:") ||
+          (nodeEnv === "production" && url.protocol !== "https:")
         );
       } catch {
         return true;
       }
     })
   ) {
-    throw new Error("APP_ORIGINS must be a comma-separated list of exact HTTP(S) origins");
+    throw new Error(
+      "APP_ORIGINS must be exact HTTP(S) origins, using HTTPS in production",
+    );
+  }
+
+  const webAppUrl =
+    typeof environment.WEB_APP_URL === "string"
+      ? environment.WEB_APP_URL.trim()
+      : "";
+  if (webAppUrl) {
+    try {
+      const url = new URL(webAppUrl);
+      if (
+        (url.protocol !== "http:" && url.protocol !== "https:") ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        (nodeEnv === "production" && url.protocol !== "https:")
+      ) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error("WEB_APP_URL must be an HTTP(S) URL using HTTPS in production");
+    }
   }
 
   const redisUrl = new URL(
@@ -100,6 +166,12 @@ export function validateEnvironment(
     } catch {
       throw new Error("GOOGLE_REDIRECT_URI must be a valid HTTP(S) URL");
     }
+    if (nodeEnv === "production") {
+      const callback = new URL(String(environment.GOOGLE_REDIRECT_URI));
+      if (callback.protocol !== "https:") {
+        throw new Error("GOOGLE_REDIRECT_URI must use HTTPS in production");
+      }
+    }
   }
 
   return {
@@ -109,5 +181,12 @@ export function validateEnvironment(
     APP_ORIGINS: origins.join(","),
     REDIS_URL: redisUrl.toString(),
     AWS_REGION: environment.AWS_REGION ?? "us-east-1",
+    S3_REGION:
+      typeof environment.S3_REGION === "string" && environment.S3_REGION.trim()
+        ? environment.S3_REGION.trim()
+        : environment.AWS_REGION ?? "us-east-1",
+    ...(s3Endpoint ? { S3_ENDPOINT: s3Endpoint.replace(/\/+$/, "") } : {}),
+    ...(s3AccessKeyId ? { S3_ACCESS_KEY_ID: s3AccessKeyId } : {}),
+    ...(s3SecretAccessKey ? { S3_SECRET_ACCESS_KEY: s3SecretAccessKey } : {}),
   };
 }

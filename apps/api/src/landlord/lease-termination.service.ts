@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LeaseStatus, MembershipRole, Prisma, TenancyStatus } from '@prisma/client';
+import { LeaseStatus, MembershipRole, TenancyStatus } from '@prisma/client';
 import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';

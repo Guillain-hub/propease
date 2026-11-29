@@ -27,6 +27,14 @@ export function PasswordRecoveryForm({ mode }: PasswordRecoveryFormProps) {
     if (isSubmitting) return;
 
     const formData = new FormData(event.currentTarget);
+    if (
+      mode === "reset" &&
+      String(formData.get("password") ?? "") !==
+        String(formData.get("confirmPassword") ?? "")
+    ) {
+      setFeedback({ kind: "error", message: "Passwords do not match." });
+      return;
+    }
     const payload =
       mode === "request"
         ? { email: String(formData.get("email") ?? "").trim() }
@@ -106,19 +114,34 @@ export function PasswordRecoveryForm({ mode }: PasswordRecoveryFormProps) {
               />
             </div>
           ) : (
-            <div className="form-field">
-              <label htmlFor="recovery-password">New password</label>
-              <input
-                id="recovery-password"
-                name="password"
-                type="password"
-                autoComplete="new-password"
-                minLength={12}
-                maxLength={128}
-                placeholder="At least 12 characters"
-                required
-              />
-            </div>
+            <>
+              <div className="form-field">
+                <label htmlFor="recovery-password">New password</label>
+                <input
+                  id="recovery-password"
+                  name="password"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  maxLength={128}
+                  placeholder="At least 12 characters"
+                  required
+                />
+              </div>
+              <div className="form-field">
+                <label htmlFor="recovery-confirm-password">Confirm new password</label>
+                <input
+                  id="recovery-confirm-password"
+                  name="confirmPassword"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  maxLength={128}
+                  placeholder="Re-enter your new password"
+                  required
+                />
+              </div>
+            </>
           )}
           <button
             type="submit"

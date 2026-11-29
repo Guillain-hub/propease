@@ -2,6 +2,7 @@ import {
   BillingCycle,
   InspectionType,
   LeaseStatus,
+  MaintenanceCostPayer,
   MaintenancePriority,
   MaintenanceStatus,
   NoticeType,
@@ -190,7 +191,7 @@ export class AssignTenantInput {
 
   @IsInt()
   @Min(1)
-  @Max(28)
+  @Max(31)
   dueDay!: number;
 
   @IsBoolean()
@@ -352,7 +353,7 @@ export class LeaseInput {
 
   @IsInt()
   @Min(1)
-  @Max(28)
+  @Max(31)
   dueDay!: number;
 
   @IsOptional()
@@ -382,6 +383,11 @@ export class LeaseStatusInput {
 }
 
 export class InspectionItemInput {
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  id?: string;
+
   @IsString()
   @MinLength(1)
   @MaxLength(120)
@@ -390,6 +396,7 @@ export class InspectionItemInput {
   @IsString()
   @MinLength(1)
   @MaxLength(80)
+  @IsIn(['GOOD', 'DAMAGED', 'NEEDS_ATTENTION', 'FAIR', 'NEEDS_REPAIR', 'NOT_INSPECTED'])
   condition!: string;
 
   @IsOptional()
@@ -411,13 +418,33 @@ export class InspectionInput {
   @IsEnum(InspectionType)
   type!: InspectionType;
 
+  @IsOptional()
   @IsDateString()
-  inspectedAt!: string;
+  scheduledAt?: string;
+
+  @IsOptional()
+  @IsDateString()
+  inspectedAt?: string;
 
   @IsOptional()
   @IsString()
   @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{12}$/i)
   inspectorId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  inspectorName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  inspectorPhone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  tenantNote?: string;
 
   @IsArray()
   @IsOptional()
@@ -425,6 +452,99 @@ export class InspectionInput {
   @ValidateNested({ each: true })
   @Type(() => InspectionItemInput)
   items?: InspectionItemInput[];
+}
+
+export class InspectionScheduleInput {
+  @IsDateString()
+  scheduledAt!: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  inspectorId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  inspectorName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  inspectorPhone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  tenantNote?: string;
+}
+
+export class InspectionReportInput {
+  @IsArray()
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => InspectionItemInput)
+  items!: InspectionItemInput[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(10000)
+  reportNotes?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  tenantNote?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, { each: true })
+  photoFileIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => InspectionItemPhotosInput)
+  itemPhotos?: InspectionItemPhotosInput[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(40)
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, { each: true })
+  resolvedTenantCommentIds?: string[];
+}
+
+export class InspectionItemPhotosInput {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(120)
+  area!: string;
+
+  @IsArray()
+  @ArrayMaxSize(6)
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, { each: true })
+  photoFileIds!: string[];
+}
+
+export class InspectionReviewInput {
+  @IsOptional()
+  @IsString()
+  @MaxLength(10000)
+  reviewNotes?: string;
+}
+
+export class CreateInspectionMaintenanceInput {
+  @IsOptional()
+  @IsString()
+  @MinLength(5)
+  @MaxLength(10000)
+  description?: string;
+
+  @IsOptional()
+  @IsEnum(MaintenancePriority)
+  priority?: MaintenancePriority;
 }
 
 export class InspectionMediaInput {
@@ -486,11 +606,21 @@ export class PaymentInput {
   @IsOptional()
   @IsString()
   @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  tenantPaymentReportId?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   tenancyId?: string;
 
   @IsOptional()
-  @IsIn(['FIFO'])
-  allocationStrategy?: 'FIFO';
+  @IsIn(['PERIOD'])
+  allocationStrategy?: 'PERIOD';
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  rentPeriod?: string;
 
   @IsOptional()
   @IsString()
@@ -521,6 +651,16 @@ export class PaymentInput {
   @ValidateNested({ each: true })
   @Type(() => PaymentAllocationInput)
   allocations!: PaymentAllocationInput[];
+}
+
+export class PaymentReconciliationInput {
+  @IsString()
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  tenancyId!: string;
+
+  @IsString()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  rentPeriod!: string;
 }
 
 export class ReversalInput {
@@ -637,6 +777,26 @@ export class MaintenanceInput {
 
   @IsEnum(MaintenancePriority)
   priority!: MaintenancePriority;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  assignedPersonName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  assignedPersonPhone?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  shareTechnicianWithTenant?: boolean;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(6)
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, { each: true })
+  photoFileIds?: string[];
 }
 
 export class MaintenanceUpdateInput {
@@ -644,9 +804,41 @@ export class MaintenanceUpdateInput {
   status!: MaintenanceStatus;
 
   @IsOptional()
+  @IsEnum(MaintenancePriority)
+  priority?: MaintenancePriority;
+
+  @IsOptional()
+  @IsEnum(MaintenanceCostPayer)
+  actualCostPayer?: MaintenanceCostPayer;
+
+  @IsOptional()
+  @IsBoolean()
+  shareTechnicianWithTenant?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  visitDateWindow?: string;
+
+  @IsOptional()
   @IsString()
   @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assignedToUserId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  assignedPersonName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  assignedPersonPhone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  managerNote?: string;
 
   @IsOptional()
   @Matches(moneyPattern)
@@ -660,6 +852,12 @@ export class MaintenanceUpdateInput {
   @IsString()
   @MaxLength(10000)
   resolutionNotes?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(6)
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, { each: true })
+  completionPhotoFileIds?: string[];
 
   @IsOptional()
   @IsString()
@@ -774,6 +972,26 @@ export class OrganisationSettingsInput {
   @IsString()
   @Matches(/^[A-Z]{3}$/)
   currency!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  landlordLegalName?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  landlordId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  landlordIdPlace?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  landlordTel?: string | null;
 }
 
 export class SubscriptionCycleInput {

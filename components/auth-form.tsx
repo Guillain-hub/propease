@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
 
 type AuthFormProps = { mode: "login" | "register" };
-type Feedback = { kind: "success" | "error"; message: string };
+type Feedback = { kind: "success" | "error" | "info"; message: string };
 type ApiError = { message?: string | string[] };
 
 const apiBaseUrl = (
@@ -18,13 +18,51 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [invitationToken, setInvitationToken] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  const [email, setEmail] = useState("");
+  const [loginMethod, setLoginMethod] = useState<"choice" | "password" | "otp">(
+    mode === "login" ? "choice" : "password",
+  );
+  const [otpRequested, setOtpRequested] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
+  const [googleLinkPending, setGoogleLinkPending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const formRef = useRef<HTMLFormElement>(null);
   const isRegister = mode === "register";
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (isRegister) setInvitationToken(params.get("invitation"));
-    if (params.get("authError") === "google") {
+    if (params.get("googleLink") === "required") {
+      setEmail(params.get("email") ?? "");
+      setLoginMethod("otp");
+      setOtpRequested(true);
+      setGoogleLinkPending(true);
+      setResendCooldown(60);
+      setFeedback({
+        kind: "success",
+        message:
+          "Enter the verification code sent to your email to securely link Google to your PropEase account.",
+      });
+    } else if (params.get("googleFallback") === "otp") {
+      setLoginMethod("otp");
+      setOtpRequested(false);
+      setOtpCode("");
+      setFeedback({
+        kind: "info",
+        message:
+          "Google couldn't sign in silently in this browser. Enter your PropEase email to continue with a verification code.",
+      });
+    } else if (params.get("sessionExpired") === "1") {
+      setFeedback({
+        kind: "error",
+        message: "Your session has expired. Please sign in again.",
+      });
+    } else if (params.get("noAccess") === "1") {
+      setFeedback({
+        kind: "error",
+        message: "This account does not currently have an active PropEase workspace.",
+      });
+    } else if (params.get("authError") === "google") {
       setFeedback({
         kind: "error",
         message:
@@ -32,6 +70,15 @@ export function AuthForm({ mode }: AuthFormProps) {
       });
     }
   }, [isRegister]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setTimeout(
+      () => setResendCooldown((current) => Math.max(0, current - 1)),
+      1000,
+    );
+    return () => window.clearTimeout(timer);
+  }, [resendCooldown]);
 
   async function continueWithGoogle() {
     if (isSubmitting) return;
@@ -87,7 +134,11 @@ export function AuthForm({ mode }: AuthFormProps) {
           authorizationUrl?: string;
         };
       } catch {
-        result = undefined;
+        throw new Error(
+          response.status >= 500
+            ? "Google sign-in is temporarily unavailable. Please make sure the API is running and try again."
+            : "Google sign-in returned an unexpected response. Please try again.",
+        );
       }
       if (!response.ok || !result?.authorizationUrl) {
         const apiMessage = Array.isArray(result?.message)
@@ -115,11 +166,86 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
   }
 
+  async function submitEmailCode(verifyCode: boolean) {
+    if (!email.trim()) {
+      setFeedback({ kind: "error", message: "Enter your email address first." });
+      return;
+    }
+    if (verifyCode && !/^\d{6}$/.test(otpCode)) {
+      setFeedback({ kind: "error", message: "Enter the 6-digit verification code." });
+      return;
+    }
+
+    setIsSubmitting(true);
+    setFeedback(null);
+    try {
+      const response = await fetch(
+        `${apiBaseUrl}/auth/email-code/${verifyCode ? "verify" : "request"}`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            verifyCode ? { email: email.trim(), code: otpCode } : { email: email.trim() },
+          ),
+        },
+      );
+      let responseBody: ApiError | undefined;
+      try {
+        responseBody = (await response.json()) as ApiError;
+      } catch {
+        responseBody = undefined;
+      }
+      if (!response.ok) {
+        const apiMessage = Array.isArray(responseBody?.message)
+          ? responseBody.message.join(". ")
+          : responseBody?.message;
+        throw new Error(
+          apiMessage ||
+            (response.status >= 500
+              ? "The service is temporarily unavailable. Please try again."
+              : "We couldn't complete your request. Check your details and try again."),
+        );
+      }
+
+      if (verifyCode) {
+        router.replace("/auth-redirect");
+        return;
+      }
+      setOtpRequested(true);
+      setOtpCode("");
+      setResendCooldown(60);
+      setFeedback({
+        kind: "success",
+        message:
+          typeof responseBody?.message === "string"
+            ? responseBody.message
+            : "If an account exists with this email, a verification code has been sent.",
+      });
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message:
+          error instanceof TypeError
+            ? "Couldn't reach the PropEase API. Make sure it is running and try again."
+            : error instanceof Error
+              ? error.message
+              : "Something went wrong. Please try again.",
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (isSubmitting) return;
 
     setFeedback(null);
+    if (!isRegister && loginMethod === "otp") {
+      await submitEmailCode(otpRequested);
+      return;
+    }
     const formData = new FormData(event.currentTarget);
     const password = String(formData.get("password") ?? "");
 
@@ -184,7 +310,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         );
       }
 
-      router.replace("/dashboard");
+      router.replace("/auth-redirect");
     } catch (error) {
       setFeedback({
         kind: "error",
@@ -253,51 +379,70 @@ export function AuthForm({ mode }: AuthFormProps) {
           )}
         </>
       )}
-      <button
-        type="button"
-        className="auth-google-button"
-        disabled={isSubmitting}
-        onClick={() => void continueWithGoogle()}
-      >
-        <span className="auth-google-mark" aria-hidden="true">G</span>
-        {isSubmitting ? "Connecting to Google..." : "Continue with Google"}
-      </button>
-      <div className="auth-divider"><span>or continue with email</span></div>
-      <div className="form-field">
-        <label htmlFor="auth-email">{invitationToken ? "Invited email address" : "Email address"} <span className="required-field-marker" aria-hidden="true">*</span></label>
-        <input
-          id="auth-email"
-          name="email"
-          type="email"
-          autoComplete="email"
-          placeholder="you@example.com"
-          maxLength={320}
-          required
-        />
-      </div>
-      <div className="form-field">
-        <label htmlFor="auth-password">Password <span className="required-field-marker" aria-hidden="true">*</span></label>
-        {isRegister ? (
+      {!googleLinkPending && (isRegister || loginMethod === "choice") && (
+        <>
+          <button
+            type="button"
+            className="auth-google-button"
+            disabled={isSubmitting}
+            onClick={() => void continueWithGoogle()}
+          >
+            <span className="auth-google-mark" aria-hidden="true">G</span>
+            {isSubmitting ? "Connecting to Google..." : "Continue with Google"}
+          </button>
+          <div className="auth-divider">
+            <span>{isRegister ? "or continue with email" : "or"}</span>
+          </div>
+          {!isRegister && (
+            <button
+              type="button"
+              className="auth-login-choice-button"
+              onClick={() => {
+                setLoginMethod("password");
+                setFeedback(null);
+              }}
+            >
+              Use email and password
+            </button>
+          )}
+        </>
+      )}
+      {(isRegister || loginMethod !== "choice") && (
+        <div className="form-field">
+          <label htmlFor="auth-email">{invitationToken ? "Invited email address" : "Email address"} <span className="required-field-marker" aria-hidden="true">*</span></label>
           <input
-            id="auth-password"
-            name="password"
-            type="password"
-            autoComplete="new-password"
-            minLength={12}
-            maxLength={128}
-            placeholder="At least 12 characters"
+            id="auth-email"
+            name="email"
+            type="email"
+            autoComplete="email"
+            placeholder="you@example.com"
+            maxLength={320}
             required
+            value={email}
+            onChange={(event) => {
+              setEmail(event.currentTarget.value);
+              if (loginMethod === "otp" && otpRequested && !googleLinkPending) {
+                setOtpRequested(false);
+                setOtpCode("");
+                setResendCooldown(0);
+              }
+            }}
+            readOnly={googleLinkPending}
           />
-        ) : (
+        </div>
+      )}
+      {isRegister || loginMethod === "password" ? (
+        <div className="form-field">
+          <label htmlFor="auth-password">Password <span className="required-field-marker" aria-hidden="true">*</span></label>
           <span className="auth-password-input">
             <input
               id="auth-password"
               name="password"
               type={showPassword ? "text" : "password"}
-              autoComplete="current-password"
+            autoComplete={isRegister ? "new-password" : "current-password"}
               minLength={12}
               maxLength={128}
-              placeholder="Your password"
+              placeholder={isRegister ? "At least 12 characters" : "Your password"}
               required
             />
             <button
@@ -310,8 +455,37 @@ export function AuthForm({ mode }: AuthFormProps) {
               {showPassword ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
             </button>
           </span>
-        )}
-      </div>
+        </div>
+      ) : otpRequested ? (
+        <div className="form-field">
+          <label htmlFor="auth-code">6-digit verification code</label>
+          <div className="auth-code-input-shell">
+            <div className="auth-code-cells" aria-hidden="true">
+              {Array.from({ length: 6 }, (_, index) => (
+                <span
+                  key={index}
+                  className={`auth-code-cell${otpCode[index] ? " is-filled" : ""}${Math.min(otpCode.length, 5) === index ? " is-active" : ""}`}
+                >
+                  {otpCode[index] || <span className="auth-code-placeholder">·</span>}
+                </span>
+              ))}
+            </div>
+            <input
+              id="auth-code"
+              className="auth-code-native-input"
+              name="code"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              pattern="[0-9]{6}"
+              maxLength={6}
+              required
+              value={otpCode}
+              onChange={(event) => setOtpCode(event.currentTarget.value.replace(/\D/g, "").slice(0, 6))}
+            />
+          </div>
+        </div>
+      ) : null}
       {isRegister && (
         <div className="form-field">
           <label htmlFor="auth-confirm-password">Confirm password <span className="required-field-marker" aria-hidden="true">*</span></label>
@@ -327,20 +501,75 @@ export function AuthForm({ mode }: AuthFormProps) {
           />
         </div>
       )}
-      <button
-        type="submit"
-        className="button button-primary button-large"
-        disabled={isSubmitting}
-      >
-        {isSubmitting
-          ? isRegister
-            ? "Creating account..."
-            : "Logging in..."
-          : isRegister
-            ? "Create account"
-            : "Log in"}{" "}
-        {!isSubmitting && <span>→</span>}
-      </button>
+      {(isRegister || loginMethod !== "choice") && (
+        <button
+          type="submit"
+          className="button button-primary button-large"
+          disabled={isSubmitting}
+        >
+          {isSubmitting
+            ? isRegister
+              ? "Creating account..."
+              : loginMethod === "otp"
+                ? otpRequested
+                  ? "Verifying code..."
+                  : "Sending code..."
+                : "Signing in..."
+            : isRegister
+              ? "Create account"
+              : loginMethod === "otp"
+                ? otpRequested
+                  ? "Verify code"
+                  : "Continue"
+                : "Sign In"}{" "}
+          {!isSubmitting && <span>→</span>}
+        </button>
+      )}
+      {!isRegister && !googleLinkPending && loginMethod !== "choice" && (
+        <button
+          type="button"
+          className="auth-login-choice-button"
+          disabled={isSubmitting}
+          onClick={() => {
+            setLoginMethod(loginMethod === "otp" ? "password" : "otp");
+            setOtpRequested(false);
+            setOtpCode("");
+            setFeedback(null);
+          }}
+        >
+          {loginMethod === "otp"
+            ? "Use email and password instead"
+            : "Continue with Email (OTP)"}
+        </button>
+      )}
+      {!isRegister && !googleLinkPending && loginMethod !== "choice" && (
+        <button
+          type="button"
+          className="auth-login-choice-button"
+          disabled={isSubmitting}
+          onClick={() => {
+            setLoginMethod("choice");
+            setOtpRequested(false);
+            setOtpCode("");
+            setResendCooldown(0);
+            setFeedback(null);
+          }}
+        >
+          Back to sign-in options
+        </button>
+      )}
+      {!isRegister && loginMethod === "otp" && otpRequested && (
+        <button
+          type="button"
+          className="auth-switch"
+          disabled={isSubmitting || resendCooldown > 0}
+          onClick={() => void submitEmailCode(false)}
+        >
+          {resendCooldown > 0
+            ? `Resend code in ${resendCooldown}s`
+            : "Resend code"}
+        </button>
+      )}
       {feedback && (
         <p
           className={`auth-feedback auth-feedback-${feedback.kind}`}

@@ -31,7 +31,7 @@ export class PrismaService
 
   constructor(config: ConfigService) {
     const databaseUrl = new URL(config.getOrThrow<string>('DATABASE_URL'));
-    databaseUrl.searchParams.set('connection_limit', '1');
+    databaseUrl.searchParams.set('connection_limit', '5');
     super({ datasources: { db: { url: databaseUrl.toString() } } });
   }
 

@@ -9,16 +9,21 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import {
+  AuthProvider,
+  EmailLoginCodePurpose,
   MembershipRole,
   MembershipStatus,
   OrganisationType,
   Prisma,
+  TenancyStatus,
 } from '@prisma/client';
 import { OAuth2Client } from 'google-auth-library';
 import type { TokenPayload } from 'google-auth-library';
 import {
   createHash,
+  createHmac,
   randomBytes,
+  randomInt,
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
@@ -56,9 +61,38 @@ export interface AuthTokens {
   user: AuthenticatedUser;
 }
 
+export interface AuthAccountProfile extends AuthenticatedUser {
+  emailVerifiedAt: Date | null;
+  lastLoginAt: Date | null;
+  providers: AuthProvider[];
+  memberships: Array<{
+    organisationId: string;
+    organisationName: string;
+    organisationType: OrganisationType;
+    role: MembershipRole;
+  }>;
+  hasTenantAccess: boolean;
+}
+
+export interface PendingGoogleLink {
+  linkRequired: true;
+  email: string;
+  tenantFlow: boolean;
+}
+
 const accessLifetimeSeconds = 15 * 60;
 const refreshLifetimeSeconds = 7 * 24 * 60 * 60;
 const passwordResetLifetimeMs = 60 * 60 * 1000;
+const emailLoginCodeLifetimeMs = 5 * 60 * 1000;
+const emailLoginCodeResendDelayMs = 60 * 1000;
+const emailLoginCodeDailyLimit = 10;
+const emailLoginCodeMaxAttempts = 5;
+const googleEmailFallbackErrors = new Set([
+  'account_selection_required',
+  'consent_required',
+  'interaction_required',
+  'login_required',
+]);
 const dummyPasswordHash = bcrypt.hash('invalid-login-timing-placeholder', 12);
 
 @Injectable()
@@ -72,7 +106,10 @@ export class AuthService {
     private readonly email: EmailService,
   ) {}
 
-  async register(input: RegisterDto): Promise<AuthTokens> {
+  async register(
+    input: RegisterDto,
+    googleIdentity?: { subject: string; email: string },
+  ): Promise<AuthTokens> {
     const email = input.email.trim().toLowerCase();
     const invitation = input.invitationToken
       ? await this.prisma.organisationInvitation.findFirst({
@@ -125,7 +162,14 @@ export class AuthService {
             name: input.name.trim(),
             email,
             passwordHash,
+            ...(googleIdentity ? { emailVerifiedAt: new Date() } : {}),
           },
+        });
+        await this.upsertAuthProvider(transaction, {
+          userId: createdUser.id,
+          provider: googleIdentity ? AuthProvider.GOOGLE : AuthProvider.EMAIL_PASSWORD,
+          ...(googleIdentity ? { providerSubject: googleIdentity.subject } : {}),
+          providerEmail: googleIdentity?.email ?? email,
         });
         if (invitation) {
           await transaction.organisationMember.create({
@@ -178,14 +222,22 @@ export class AuthService {
 
       return this.createTokens(user);
     } catch (error) {
+      const uniqueTarget =
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+          ? error.meta?.target
+          : undefined;
+      const emailConflict =
+        (Array.isArray(uniqueTarget) && uniqueTarget.includes('email')) ||
+        (typeof uniqueTarget === 'string' &&
+          uniqueTarget.toLowerCase().includes('email'));
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002' &&
-        Array.isArray(error.meta?.target) &&
-        error.meta.target.includes('email')
+        emailConflict
       ) {
         throw new ConflictException(
-          'An account with this email already exists',
+          'We could not complete registration with those details. Please check the information and try again.',
         );
       }
       throw error;
@@ -193,19 +245,338 @@ export class AuthService {
   }
 
   async login(input: LoginDto): Promise<AuthTokens> {
-    const user = await this.prisma.user.findUnique({
-      where: { email: input.email.trim().toLowerCase() },
-    });
-    const passwordMatches = await bcrypt.compare(
-      input.password,
-      user?.passwordHash ?? (await dummyPasswordHash),
+    const user = await this.authenticatePassword(input);
+    await this.prisma.$transaction((transaction) =>
+      this.upsertAuthProvider(transaction, {
+        userId: user.id,
+        provider: AuthProvider.EMAIL_PASSWORD,
+        providerEmail: user.email,
+      }),
     );
+    return this.createTokens(user);
+  }
 
-    if (!user || user.status !== 'ACTIVE' || !passwordMatches) {
-      throw new UnauthorizedException('Email or password is incorrect');
+  async loginTenant(input: LoginDto): Promise<AuthTokens> {
+    const user = await this.authenticatePassword(input);
+    try {
+      await this.prisma.$transaction(async (transaction) => {
+        await this.linkTenantProfile(transaction, user.id, user.email);
+        await this.upsertAuthProvider(transaction, {
+          userId: user.id,
+          provider: AuthProvider.EMAIL_PASSWORD,
+          providerEmail: user.email,
+        });
+      });
+    } catch (error) {
+      if (error instanceof UnauthorizedException || error instanceof ConflictException) {
+        throw new UnauthorizedException('Email or password is incorrect');
+      }
+      throw error;
+    }
+    return this.createTokens(user);
+  }
+
+  async requestEmailLoginCode(
+    rawEmail: string,
+    tenantOnly = false,
+  ): Promise<{ message: string }> {
+    const message =
+      'If an account exists or is eligible for sign-in with this email, a verification code has been sent.';
+    const email = rawEmail.trim().toLowerCase();
+    const [user, tenants] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { email },
+        select: { id: true, status: true },
+      }),
+      this.findEligibleTenantProfiles(this.prisma, email),
+    ]);
+
+    const tenantEligible =
+      tenants.length === 1 &&
+      (tenants[0].userId === null || tenants[0].userId === user?.id);
+    if (
+      (user && user.status !== 'ACTIVE') ||
+      (tenantOnly && !tenantEligible) ||
+      (!user && !tenantEligible)
+    ) {
+      return { message };
     }
 
-    return this.createTokens(user);
+    const pendingGoogleLink = await this.prisma.emailLoginCode.findFirst({
+      where: {
+        email,
+        purpose: EmailLoginCodePurpose.GOOGLE_LINK,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+        attempts: { lt: emailLoginCodeMaxAttempts },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        googleSubject: true,
+        invitationId: true,
+        tenantFlow: true,
+      },
+    });
+    await this.createEmailLoginCode(
+      email,
+      pendingGoogleLink?.googleSubject
+        ? {
+            purpose: EmailLoginCodePurpose.GOOGLE_LINK,
+            googleSubject: pendingGoogleLink.googleSubject,
+            ...(pendingGoogleLink.invitationId
+              ? { invitationId: pendingGoogleLink.invitationId }
+              : {}),
+            ...(pendingGoogleLink.tenantFlow ? { tenantFlow: true } : {}),
+          }
+        : {},
+    );
+    return { message };
+  }
+
+  async verifyEmailLoginCode(
+    rawEmail: string,
+    code: string,
+    tenantOnly = false,
+  ): Promise<AuthTokens> {
+    const email = rawEmail.trim().toLowerCase();
+    const now = new Date();
+    const challenge = await this.prisma.emailLoginCode.findFirst({
+      where: {
+        email,
+        consumedAt: null,
+        expiresAt: { gt: now },
+        attempts: { lt: emailLoginCodeMaxAttempts },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        codeHash: true,
+        purpose: true,
+        googleSubject: true,
+        invitationId: true,
+        tenantFlow: true,
+      },
+    });
+    if (!challenge) {
+      throw new BadRequestException('The verification code is invalid or expired');
+    }
+
+    const expectedHash = Buffer.from(challenge.codeHash, 'hex');
+    const suppliedHash = Buffer.from(this.hashEmailLoginCode(email, code), 'hex');
+    if (
+      expectedHash.length !== suppliedHash.length ||
+      !timingSafeEqual(expectedHash, suppliedHash)
+    ) {
+      await this.prisma.emailLoginCode.updateMany({
+        where: {
+          id: challenge.id,
+          consumedAt: null,
+          attempts: { lt: emailLoginCodeMaxAttempts },
+        },
+        data: { attempts: { increment: 1 } },
+      });
+      throw new BadRequestException('The verification code is invalid or expired');
+    }
+
+    const result = await this.prisma.$transaction(async (transaction) => {
+      const claimed = await transaction.emailLoginCode.updateMany({
+        where: {
+          id: challenge.id,
+          consumedAt: null,
+          expiresAt: { gt: now },
+          attempts: { lt: emailLoginCodeMaxAttempts },
+        },
+        data: { consumedAt: now },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException('The verification code is invalid or expired');
+      }
+
+      if (challenge.purpose === EmailLoginCodePurpose.GOOGLE_LINK) {
+        const linkedUser = await transaction.user.findUnique({
+          where: { email },
+          select: { id: true, name: true, email: true, status: true },
+        });
+        if (
+          !linkedUser ||
+          linkedUser.status !== 'ACTIVE' ||
+          !challenge.googleSubject
+        ) {
+          return null;
+        }
+
+        const tenantProfiles = await this.findEligibleTenantProfiles(
+          transaction,
+          email,
+        );
+        const tenantEligible =
+          tenantProfiles.length === 1 &&
+          (tenantProfiles[0].userId === null ||
+            tenantProfiles[0].userId === linkedUser.id);
+        if (tenantOnly && !tenantEligible) return null;
+        if (
+          challenge.tenantFlow ||
+          tenantEligible
+        ) {
+          await this.linkTenantProfile(transaction, linkedUser.id, email);
+        }
+        if (challenge.invitationId) {
+          await this.acceptGoogleInvitationById(
+            transaction,
+            linkedUser.id,
+            email,
+            challenge.invitationId,
+          );
+        }
+        await this.upsertAuthProvider(transaction, {
+          userId: linkedUser.id,
+          provider: AuthProvider.GOOGLE,
+          providerSubject: challenge.googleSubject,
+          providerEmail: email,
+        });
+        await transaction.user.updateMany({
+          where: { id: linkedUser.id, emailVerifiedAt: null },
+          data: { emailVerifiedAt: now },
+        });
+        return linkedUser;
+      }
+
+      let loginUser = await transaction.user.findUnique({
+        where: { email },
+        select: { id: true, name: true, email: true, status: true },
+      });
+      if (loginUser?.status === 'DISABLED') return null;
+
+      const tenants = await this.findEligibleTenantProfiles(transaction, email);
+      if (
+        tenantOnly &&
+        (tenants.length !== 1 ||
+          (loginUser !== null &&
+            tenants[0].userId !== null &&
+            tenants[0].userId !== loginUser.id))
+      ) {
+        return null;
+      }
+
+      if (!loginUser) {
+        if (tenants.length !== 1 || tenants[0].userId !== null) return null;
+        loginUser = await transaction.user.create({
+          data: {
+            name: tenants[0].legalName,
+            email,
+            passwordHash: await bcrypt.hash(
+              randomBytes(48).toString('base64url'),
+              12,
+            ),
+            emailVerifiedAt: now,
+          },
+          select: { id: true, name: true, email: true, status: true },
+        });
+        await this.linkTenantProfile(transaction, loginUser.id, email);
+      } else {
+        if (
+          tenants.length === 1 &&
+          (tenants[0].userId === null || tenants[0].userId === loginUser.id)
+        ) {
+          await this.linkTenantProfile(transaction, loginUser.id, email);
+        }
+      }
+
+      await this.upsertAuthProvider(transaction, {
+        userId: loginUser.id,
+        provider: AuthProvider.EMAIL_OTP,
+        providerEmail: email,
+      });
+      await transaction.user.updateMany({
+        where: { id: loginUser.id, emailVerifiedAt: null },
+        data: { emailVerifiedAt: now },
+      });
+      return loginUser;
+    });
+    if (!result) {
+      throw new BadRequestException('The verification code is invalid or expired');
+    }
+    return this.createTokens(result);
+  }
+
+  private async createEmailLoginCode(
+    email: string,
+    context: {
+      purpose?: EmailLoginCodePurpose;
+      googleSubject?: string;
+      invitationId?: string;
+      tenantFlow?: boolean;
+    } = {},
+  ): Promise<boolean> {
+    const now = new Date();
+    const [recentRequest, dailyRequestCount] = await Promise.all([
+      this.prisma.emailLoginCode.findFirst({
+        where: {
+          email,
+          createdAt: {
+            gt: new Date(now.getTime() - emailLoginCodeResendDelayMs),
+          },
+        },
+        select: { id: true },
+      }),
+      this.prisma.emailLoginCode.count({
+        where: {
+          email,
+          createdAt: { gt: new Date(now.getTime() - 24 * 60 * 60 * 1000) },
+        },
+      }),
+    ]);
+    if (recentRequest || dailyRequestCount >= emailLoginCodeDailyLimit) {
+      return false;
+    }
+
+    const code = String(randomInt(100_000, 1_000_000));
+    const challenge = await this.prisma.$transaction(async (transaction) => {
+      await transaction.emailLoginCode.updateMany({
+        where: { email, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      return transaction.emailLoginCode.create({
+        data: {
+          email,
+          codeHash: this.hashEmailLoginCode(email, code),
+          expiresAt: new Date(now.getTime() + emailLoginCodeLifetimeMs),
+          ...(context.purpose ? { purpose: context.purpose } : {}),
+          ...(context.googleSubject ? { googleSubject: context.googleSubject } : {}),
+          ...(context.invitationId ? { invitationId: context.invitationId } : {}),
+          ...(context.tenantFlow ? { tenantFlow: true } : {}),
+        },
+        select: { id: true },
+      });
+    });
+
+    try {
+      await this.email.send(
+        email,
+        context.purpose === EmailLoginCodePurpose.GOOGLE_LINK
+          ? 'Verify your PropEase account link'
+          : 'Your PropEase verification code',
+        [
+          `Your PropEase verification code is ${code}.`,
+          '',
+          'It expires in 5 minutes and can only be used once.',
+          'If you did not request this code, you can ignore this email.',
+        ].join('\n'),
+      );
+    } catch (error) {
+      await this.prisma.emailLoginCode.deleteMany({
+        where: { id: challenge.id },
+      });
+      this.logger.error(
+        'PropEase verification code email could not be sent',
+        error instanceof Error ? error.stack : undefined,
+      );
+      throw new ServiceUnavailableException(
+        'A verification code could not be sent. Try again later.',
+      );
+    }
+
+    return true;
   }
 
   async createGoogleAuthorizationUrl(
@@ -242,7 +613,7 @@ export class AuthService {
       stateCookie,
       authorizationUrl: client.generateAuthUrl({
         access_type: 'online',
-        prompt: 'select_account',
+        prompt: input.flow === 'register' ? 'select_account' : 'none',
         scope: ['openid', 'email', 'profile'],
         state,
         nonce,
@@ -250,11 +621,207 @@ export class AuthService {
     };
   }
 
+  async getGoogleEmailFallbackFlow(
+    providerError: string,
+    state: string | undefined,
+    stateCookie: string | undefined,
+  ): Promise<'login' | 'tenant' | null> {
+    if (!googleEmailFallbackErrors.has(providerError)) return null;
+
+    const oauthState = await this.verifyGoogleOAuthState(state, stateCookie);
+    return oauthState.flow === 'login' || oauthState.flow === 'tenant'
+      ? oauthState.flow
+      : null;
+  }
+
   async authenticateWithGoogle(
     code: string,
     state: string,
     stateCookie: string | undefined,
-  ): Promise<AuthTokens> {
+  ): Promise<AuthTokens | PendingGoogleLink> {
+    const oauthState = await this.verifyGoogleOAuthState(state, stateCookie);
+
+    const client = this.createGoogleClient();
+    const expectedAudience = this.config.getOrThrow<string>('GOOGLE_CLIENT_ID');
+    let payload: TokenPayload | undefined;
+    try {
+      const { tokens } = await client.getToken(code);
+      if (!tokens.id_token) throw new Error('Google did not return an ID token');
+      const ticket = await client.verifyIdToken({
+        idToken: tokens.id_token,
+        audience: expectedAudience,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      throw new UnauthorizedException('Google identity could not be verified');
+    }
+    const audiences = Array.isArray(payload?.aud)
+      ? payload.aud
+      : [payload?.aud];
+    if (
+      !payload?.sub ||
+      !payload.email ||
+      payload.email_verified !== true ||
+      payload.nonce !== oauthState.nonce ||
+      !payload.iss ||
+      !['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss) ||
+      !payload.exp ||
+      payload.exp * 1000 <= Date.now() ||
+      !audiences.includes(expectedAudience)
+    ) {
+      throw new UnauthorizedException(
+        'Google must verify the email address to continue',
+      );
+    }
+
+    const email = payload.email.trim().toLowerCase();
+    const linkedIdentity = await this.prisma.userAuthProvider.findUnique({
+      where: {
+        provider_providerSubject: {
+          provider: AuthProvider.GOOGLE,
+          providerSubject: payload.sub,
+        },
+      },
+      select: {
+        user: { select: { id: true, name: true, email: true, status: true } },
+      },
+    });
+    const existing = linkedIdentity?.user ?? (await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, name: true, email: true, status: true },
+    }));
+    if (existing?.status === 'DISABLED') {
+      throw new UnauthorizedException('This account is unavailable');
+    }
+
+    if (linkedIdentity && existing) {
+      if (oauthState.flow === 'tenant') {
+        await this.prisma.$transaction((transaction) =>
+          this.linkTenantProfile(transaction, existing.id, email),
+        );
+      }
+      if (oauthState.invitationToken) {
+        await this.acceptGoogleInvitation(
+          existing.id,
+          email,
+          oauthState.invitationToken,
+        );
+      }
+      return this.createTokens(existing);
+    }
+
+    if (existing) {
+      const currentGoogleLink = await this.prisma.userAuthProvider.findUnique({
+        where: {
+          userId_provider: {
+            userId: existing.id,
+            provider: AuthProvider.GOOGLE,
+          },
+        },
+        select: { providerSubject: true },
+      });
+      if (currentGoogleLink) {
+        throw new ConflictException(
+          'A different Google account is already linked to this PropEase account',
+        );
+      }
+
+      if (oauthState.flow === 'tenant') {
+        const tenants = await this.findEligibleTenantProfiles(this.prisma, email);
+        if (
+          tenants.length !== 1 ||
+          (tenants[0].userId !== null && tenants[0].userId !== existing.id)
+        ) {
+          throw new UnauthorizedException(
+            'No active tenant profile matches this Google account',
+          );
+        }
+      }
+
+      const invitationId = oauthState.invitationToken
+        ? await this.findGoogleInvitationId(
+            email,
+            oauthState.invitationToken,
+          )
+        : undefined;
+      const sent = await this.createEmailLoginCode(email, {
+        purpose: EmailLoginCodePurpose.GOOGLE_LINK,
+        googleSubject: payload.sub,
+        ...(invitationId ? { invitationId } : {}),
+        ...(oauthState.flow === 'tenant' ? { tenantFlow: true } : {}),
+      });
+      if (!sent) {
+        throw new BadRequestException(
+          'Wait before requesting another verification code, then try Google sign-in again',
+        );
+      }
+      return {
+        linkRequired: true,
+        email,
+        tenantFlow: oauthState.flow === 'tenant',
+      };
+    }
+
+    if (oauthState.flow === 'tenant' || oauthState.flow === 'login') {
+      const tenantProfiles = await this.findEligibleTenantProfiles(
+        this.prisma,
+        email,
+      );
+      if (tenantProfiles.length === 1 && tenantProfiles[0].userId === null) {
+        const name = payload.name?.trim() || email.split('@')[0] || 'Tenant';
+        return this.registerTenantFromGoogle(
+          email,
+          name.slice(0, 160),
+          payload.sub,
+        );
+      }
+    }
+
+    if (oauthState.flow === 'tenant') {
+      throw new UnauthorizedException(
+        'No active tenant profile matches this Google account',
+      );
+    }
+
+    if (oauthState.flow !== 'register') {
+      throw new UnauthorizedException(
+        'No PropEase account is linked to this Google account. Create an account first.',
+      );
+    }
+
+    const name =
+      payload.name?.trim() ||
+      email.split('@')[0] ||
+      'Google user';
+    const password = randomBytes(48).toString('base64url');
+    return this.register(
+      {
+        name: name.slice(0, 160),
+        email,
+        password,
+        ...(oauthState.invitationToken
+          ? { invitationToken: oauthState.invitationToken }
+          : {
+              organisationName: oauthState.organisationName,
+              organisationType:
+                oauthState.organisationType ?? OrganisationType.LANDLORD,
+            }),
+      },
+      { subject: payload.sub, email },
+    );
+  }
+
+  frontendUrl(path: string): string {
+    const origin =
+      this.config.get<string>('WEB_APP_URL')?.trim() ||
+      this.config.getOrThrow<string>('APP_ORIGINS').split(',')[0].trim();
+    return new URL(path, origin).toString();
+  }
+
+  private async verifyGoogleOAuthState(
+    state: string | undefined,
+    stateCookie: string | undefined,
+  ): Promise<GoogleOAuthState> {
     if (!stateCookie) {
       throw new UnauthorizedException('Google sign-in state is missing');
     }
@@ -277,81 +844,7 @@ export class AuthService {
     if (!oauthState.state || oauthState.state !== state) {
       throw new UnauthorizedException('Google sign-in state does not match');
     }
-
-    const client = this.createGoogleClient();
-    let payload: TokenPayload | undefined;
-    try {
-      const { tokens } = await client.getToken(code);
-      if (!tokens.id_token) throw new Error('Google did not return an ID token');
-      const ticket = await client.verifyIdToken({
-        idToken: tokens.id_token,
-        audience: this.config.getOrThrow<string>('GOOGLE_CLIENT_ID'),
-      });
-      payload = ticket.getPayload();
-    } catch {
-      throw new UnauthorizedException('Google identity could not be verified');
-    }
-    if (
-      !payload?.sub ||
-      !payload.email ||
-      payload.email_verified !== true ||
-      payload.nonce !== oauthState.nonce
-    ) {
-      throw new UnauthorizedException(
-        'Google must verify the email address to continue',
-      );
-    }
-
-    const email = payload.email.trim().toLowerCase();
-    const existing = await this.prisma.user.findUnique({
-      where: { email },
-      select: { id: true, name: true, email: true, status: true },
-    });
-    if (existing?.status === 'DISABLED') {
-      throw new UnauthorizedException('This account is unavailable');
-    }
-
-    if (existing) {
-      if (oauthState.invitationToken) {
-        await this.acceptGoogleInvitation(
-          existing.id,
-          email,
-          oauthState.invitationToken,
-        );
-      }
-      return this.createTokens(existing);
-    }
-
-    if (oauthState.flow !== 'register') {
-      throw new UnauthorizedException(
-        'No PropEase account is linked to this Google account. Create an account first.',
-      );
-    }
-
-    const name =
-      payload.name?.trim() ||
-      email.split('@')[0] ||
-      'Google user';
-    const password = randomBytes(48).toString('base64url');
-    return this.register({
-      name: name.slice(0, 160),
-      email,
-      password,
-      ...(oauthState.invitationToken
-        ? { invitationToken: oauthState.invitationToken }
-        : {
-            organisationName: oauthState.organisationName,
-            organisationType:
-              oauthState.organisationType ?? OrganisationType.LANDLORD,
-          }),
-    });
-  }
-
-  frontendUrl(path: string): string {
-    const origin =
-      this.config.get<string>('WEB_APP_URL')?.trim() ||
-      this.config.getOrThrow<string>('APP_ORIGINS').split(',')[0].trim();
-    return new URL(path, origin).toString();
+    return oauthState;
   }
 
   private createGoogleClient(): OAuth2Client {
@@ -366,14 +859,130 @@ export class AuthService {
     return new OAuth2Client(clientId, clientSecret, redirectUri);
   }
 
+  private async findEligibleTenantProfiles(
+    client: Pick<Prisma.TransactionClient, 'tenant'>,
+    email: string,
+  ) {
+    return client.tenant.findMany({
+      where: {
+        email: { equals: email, mode: 'insensitive' },
+        archivedAt: null,
+        tenancies: {
+          some: {
+            status: { in: [TenancyStatus.ACTIVE, TenancyStatus.UPCOMING] },
+          },
+        },
+      },
+      select: { id: true, userId: true, legalName: true },
+    });
+  }
+
+  private async upsertAuthProvider(
+    transaction: Prisma.TransactionClient,
+    input: {
+      userId: string;
+      provider: AuthProvider;
+      providerSubject?: string;
+      providerEmail?: string;
+    },
+  ): Promise<void> {
+    if (input.provider === AuthProvider.GOOGLE) {
+      if (!input.providerSubject) {
+        throw new BadRequestException('A Google identity subject is required');
+      }
+      const [subjectOwner, userLink] = await Promise.all([
+        transaction.userAuthProvider.findUnique({
+          where: {
+            provider_providerSubject: {
+              provider: AuthProvider.GOOGLE,
+              providerSubject: input.providerSubject,
+            },
+          },
+          select: { userId: true },
+        }),
+        transaction.userAuthProvider.findUnique({
+          where: {
+            userId_provider: {
+              userId: input.userId,
+              provider: AuthProvider.GOOGLE,
+            },
+          },
+          select: { providerSubject: true },
+        }),
+      ]);
+      if (
+        (subjectOwner && subjectOwner.userId !== input.userId) ||
+        (userLink && userLink.providerSubject !== input.providerSubject)
+      ) {
+        throw new ConflictException(
+          'This Google account is already linked to another PropEase account',
+        );
+      }
+    }
+
+    await transaction.userAuthProvider.upsert({
+      where: {
+        userId_provider: {
+          userId: input.userId,
+          provider: input.provider,
+        },
+      },
+      create: {
+        userId: input.userId,
+        provider: input.provider,
+        providerSubject: input.providerSubject,
+        providerEmail: input.providerEmail,
+      },
+      update: {
+        providerEmail: input.providerEmail,
+      },
+    });
+  }
+
+  private async findGoogleInvitationId(
+    email: string,
+    token: string,
+  ): Promise<string> {
+    const invitation = await this.prisma.organisationInvitation.findFirst({
+      where: {
+        tokenHash: this.hashToken(token),
+        email,
+        acceptedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+    if (!invitation) {
+      throw new BadRequestException('This invitation link is invalid or expired');
+    }
+    return invitation.id;
+  }
+
   private async acceptGoogleInvitation(
     userId: string,
     email: string,
     token: string,
   ): Promise<void> {
-    const invitation = await this.prisma.organisationInvitation.findFirst({
+    const invitationId = await this.findGoogleInvitationId(email, token);
+    await this.prisma.$transaction((transaction) =>
+      this.acceptGoogleInvitationById(
+        transaction,
+        userId,
+        email,
+        invitationId,
+      ),
+    );
+  }
+
+  private async acceptGoogleInvitationById(
+    transaction: Prisma.TransactionClient,
+    userId: string,
+    email: string,
+    invitationId: string,
+  ): Promise<void> {
+    const invitation = await transaction.organisationInvitation.findFirst({
       where: {
-        tokenHash: this.hashToken(token),
+        id: invitationId,
         email,
         acceptedAt: null,
         expiresAt: { gt: new Date() },
@@ -389,59 +998,157 @@ export class AuthService {
       throw new BadRequestException('This invitation link is invalid or expired');
     }
 
-    await this.prisma.$transaction(async (transaction) => {
-      const claimed = await transaction.organisationInvitation.updateMany({
-        where: {
-          id: invitation.id,
-          acceptedAt: null,
-          expiresAt: { gt: new Date() },
+    const claimed = await transaction.organisationInvitation.updateMany({
+      where: {
+        id: invitation.id,
+        acceptedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      data: { acceptedAt: new Date() },
+    });
+    if (claimed.count !== 1) {
+      throw new BadRequestException('This invitation link is invalid or expired');
+    }
+    await transaction.organisationMember.upsert({
+      where: {
+        organisationId_userId: {
+          organisationId: invitation.organisationId,
+          userId,
         },
-        data: { acceptedAt: new Date() },
+      },
+      create: {
+        organisationId: invitation.organisationId,
+        userId,
+        role: invitation.role,
+        status: MembershipStatus.ACTIVE,
+        joinedAt: new Date(),
+      },
+      update: {
+        role: invitation.role,
+        status: MembershipStatus.ACTIVE,
+        joinedAt: new Date(),
+      },
+    });
+    await transaction.propertyAssignment.deleteMany({
+      where: { userId, property: { organisationId: invitation.organisationId } },
+    });
+    if (invitation.propertyIds.length) {
+      await transaction.propertyAssignment.createMany({
+        data: invitation.propertyIds.map((propertyId) => ({
+          propertyId,
+          userId,
+        })),
       });
-      if (claimed.count !== 1) {
-        throw new BadRequestException('This invitation link is invalid or expired');
+    }
+    await transaction.auditLog.create({
+      data: {
+        organisationId: invitation.organisationId,
+        userId,
+        action: 'team.invitation_accepted',
+        entityType: 'organisation_member',
+        entityId: userId,
+      },
+    });
+  }
+
+  private async registerTenantFromGoogle(
+    email: string,
+    name: string,
+    googleSubject: string,
+  ): Promise<AuthTokens> {
+    const passwordHash = await bcrypt.hash(randomBytes(48).toString('base64url'), 12);
+    try {
+      const user = await this.prisma.$transaction(async (transaction) => {
+        const createdUser = await transaction.user.create({
+          data: { name, email, passwordHash, emailVerifiedAt: new Date() },
+        });
+        await this.upsertAuthProvider(transaction, {
+          userId: createdUser.id,
+          provider: AuthProvider.GOOGLE,
+          providerSubject: googleSubject,
+          providerEmail: email,
+        });
+        await this.linkTenantProfile(transaction, createdUser.id, email);
+        return createdUser;
+      });
+      return this.createTokens(user);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException('An account with this email already exists');
       }
-      await transaction.organisationMember.upsert({
-        where: {
-          organisationId_userId: {
-            organisationId: invitation.organisationId,
-            userId,
+      throw error;
+    }
+  }
+
+  private async authenticatePassword(input: LoginDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { email: input.email.trim().toLowerCase() },
+    });
+    const passwordMatches = await bcrypt.compare(
+      input.password,
+      user?.passwordHash ?? (await dummyPasswordHash),
+    );
+
+    if (!user || user.status !== 'ACTIVE' || !passwordMatches) {
+      throw new UnauthorizedException('Email or password is incorrect');
+    }
+
+    return user;
+  }
+
+  private async linkTenantProfile(
+    transaction: Prisma.TransactionClient,
+    userId: string,
+    email: string,
+  ): Promise<void> {
+    const tenants = await transaction.tenant.findMany({
+      where: {
+        email: { equals: email.trim(), mode: 'insensitive' },
+        archivedAt: null,
+        tenancies: {
+          some: {
+            status: { in: [TenancyStatus.ACTIVE, TenancyStatus.UPCOMING] },
           },
         },
-        create: {
-          organisationId: invitation.organisationId,
-          userId,
-          role: invitation.role,
-          status: MembershipStatus.ACTIVE,
-          joinedAt: new Date(),
-        },
-        update: {
-          role: invitation.role,
-          status: MembershipStatus.ACTIVE,
-          joinedAt: new Date(),
-        },
-      });
-      await transaction.propertyAssignment.deleteMany({
-        where: { userId, property: { organisationId: invitation.organisationId } },
-      });
-      if (invitation.propertyIds.length) {
-        await transaction.propertyAssignment.createMany({
-          data: invitation.propertyIds.map((propertyId) => ({
-            propertyId,
-            userId,
-          })),
-        });
-      }
-      await transaction.auditLog.create({
-        data: {
-          organisationId: invitation.organisationId,
-          userId,
-          action: 'team.invitation_accepted',
-          entityType: 'organisation_member',
-          entityId: userId,
-        },
-      });
+      },
+      select: { id: true, userId: true },
     });
+    if (tenants.length !== 1) {
+      throw new UnauthorizedException(
+        'No active tenant profile matches this email. Ask your property manager to verify the email on your lease.',
+      );
+    }
+
+    const tenant = tenants[0];
+    if (tenant.userId === userId) return;
+    if (tenant.userId) {
+      throw new UnauthorizedException(
+        'This tenant profile is linked to another account. Ask your property manager for help.',
+      );
+    }
+
+    const currentTenant = await transaction.tenant.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (currentTenant) {
+      throw new ConflictException(
+        'This account is already linked to a different tenant profile',
+      );
+    }
+
+    const linked = await transaction.tenant.updateMany({
+      where: { id: tenant.id, userId: null, archivedAt: null },
+      data: { userId },
+    });
+    if (linked.count !== 1) {
+      throw new ConflictException(
+        'This tenant profile was linked to another account',
+      );
+    }
   }
 
   async requestPasswordReset(
@@ -502,6 +1209,54 @@ export class AuthService {
     return { message };
   }
 
+  async changePassword(
+    userId: string,
+    currentSessionId: string,
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { passwordHash: true, email: true },
+    });
+    if (!user || !(await bcrypt.compare(currentPassword, user.passwordHash))) {
+      throw new BadRequestException('Current password is incorrect');
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await this.prisma.$transaction(async (transaction) => {
+      const updated = await transaction.user.updateMany({
+        where: { id: userId, passwordHash: user.passwordHash },
+        data: { passwordHash },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('Password changed before this request completed');
+      }
+      await this.upsertAuthProvider(transaction, {
+        userId,
+        provider: AuthProvider.EMAIL_PASSWORD,
+        providerEmail: user.email,
+      });
+      await transaction.authSession.updateMany({
+        where: {
+          userId,
+          id: { not: currentSessionId },
+          revokedAt: null,
+        },
+        data: { revokedAt: new Date() },
+      });
+    });
+    const notificationSent = await this.sendPasswordChangedNotification(
+      userId,
+      user.email,
+    );
+    return {
+      message: notificationSent
+        ? 'Password updated successfully'
+        : 'Password updated successfully, but the confirmation email could not be sent.',
+    };
+  }
+
   async resetPassword(
     token: string,
     password: string,
@@ -514,7 +1269,7 @@ export class AuthService {
         expiresAt: { gt: new Date() },
         user: { status: 'ACTIVE' },
       },
-      select: { id: true, userId: true },
+      select: { id: true, userId: true, user: { select: { email: true } } },
     });
     if (!resetToken) {
       throw new BadRequestException(
@@ -541,7 +1296,12 @@ export class AuthService {
 
       await transaction.user.update({
         where: { id: resetToken.userId },
-        data: { passwordHash },
+        data: { passwordHash, emailVerifiedAt: now },
+      });
+      await this.upsertAuthProvider(transaction, {
+        userId: resetToken.userId,
+        provider: AuthProvider.EMAIL_PASSWORD,
+        providerEmail: resetToken.user.email,
       });
       await transaction.authSession.updateMany({
         where: { userId: resetToken.userId, revokedAt: null },
@@ -549,7 +1309,39 @@ export class AuthService {
       });
     });
 
-    return { message: 'Your password has been reset. You can now log in.' };
+    const notificationSent = await this.sendPasswordChangedNotification(
+      resetToken.userId,
+      resetToken.user.email,
+    );
+    return {
+      message: notificationSent
+        ? 'Your password has been reset. You can now log in.'
+        : 'Your password has been reset, but the confirmation email could not be sent.',
+    };
+  }
+
+  private async sendPasswordChangedNotification(
+    userId: string,
+    email: string,
+  ): Promise<boolean> {
+    try {
+      await this.email.send(
+        email,
+        'Your PropEase password has changed',
+        [
+          'Your PropEase password was changed successfully.',
+          '',
+          'If you did not make this change, contact your property administrator and reset your password again.',
+        ].join('\n'),
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Password change notification could not be sent for user ${userId}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+      return false;
+    }
   }
 
   async refresh(rawToken: string | undefined): Promise<AuthTokens> {
@@ -651,27 +1443,98 @@ export class AuthService {
     });
   }
 
-  async getUser(userId: string): Promise<AuthenticatedUser> {
+  async getUser(userId: string): Promise<AuthAccountProfile> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, name: true, email: true, status: true },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        status: true,
+        emailVerifiedAt: true,
+        lastLoginAt: true,
+        authProviders: { select: { provider: true } },
+        memberships: {
+          where: { status: MembershipStatus.ACTIVE },
+          select: {
+            organisationId: true,
+            role: true,
+            organisation: {
+              select: { name: true, type: true },
+            },
+          },
+        },
+        ownedOrganisations: {
+          select: { id: true, name: true, type: true },
+        },
+        tenantProfile: {
+          select: {
+            archivedAt: true,
+            tenancies: {
+              where: {
+                status: { in: [TenancyStatus.ACTIVE, TenancyStatus.UPCOMING] },
+              },
+              select: { id: true },
+              take: 1,
+            },
+          },
+        },
+      },
     });
     if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Account is unavailable');
     }
-    return { id: user.id, name: user.name, email: user.email };
+
+    const memberships = user.memberships.map((membership) => ({
+      organisationId: membership.organisationId,
+      organisationName: membership.organisation.name,
+      organisationType: membership.organisation.type,
+      role: membership.role,
+    }));
+    for (const organisation of user.ownedOrganisations) {
+      if (!memberships.some((membership) => membership.organisationId === organisation.id)) {
+        memberships.push({
+          organisationId: organisation.id,
+          organisationName: organisation.name,
+          organisationType: organisation.type,
+          role: MembershipRole.OWNER,
+        });
+      }
+    }
+
+    return {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      emailVerifiedAt: user.emailVerifiedAt,
+      lastLoginAt: user.lastLoginAt,
+      providers: user.authProviders.map(({ provider }) => provider),
+      memberships,
+      hasTenantAccess: Boolean(
+        user.tenantProfile &&
+          !user.tenantProfile.archivedAt &&
+          user.tenantProfile.tenancies.length,
+      ),
+    };
   }
 
   private async createTokens(user: AuthenticatedUser): Promise<AuthTokens> {
     const tokens = await this.buildTokens(user, randomUUID());
-    await this.prisma.authSession.create({
-      data: {
-        id: tokens.sessionId,
-        userId: user.id,
-        tokenFamilyId: tokens.familyId,
-        refreshTokenHash: this.hashToken(tokens.refreshToken),
-        expiresAt: new Date(Date.now() + refreshLifetimeSeconds * 1000),
-      },
+    const now = new Date();
+    await this.prisma.$transaction(async (transaction) => {
+      await transaction.user.update({
+        where: { id: user.id },
+        data: { lastLoginAt: now },
+      });
+      await transaction.authSession.create({
+        data: {
+          id: tokens.sessionId,
+          userId: user.id,
+          tokenFamilyId: tokens.familyId,
+          refreshTokenHash: this.hashToken(tokens.refreshToken),
+          expiresAt: new Date(now.getTime() + refreshLifetimeSeconds * 1000),
+        },
+      });
     });
     return {
       accessToken: tokens.accessToken,
@@ -753,6 +1616,15 @@ export class AuthService {
 
   private hashToken(token: string): string {
     return createHash('sha256').update(token).digest('hex');
+  }
+
+  private hashEmailLoginCode(email: string, code: string): string {
+    return createHmac(
+      'sha256',
+      this.config.getOrThrow<string>('JWT_ACCESS_SECRET'),
+    )
+      .update(`${email}:${code}`)
+      .digest('hex');
   }
 
   private toAuthenticatedUser(user: AuthenticatedUser): AuthenticatedUser {

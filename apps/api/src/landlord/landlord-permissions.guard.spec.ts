@@ -12,17 +12,37 @@ function requestContext(request: Partial<Request>): ExecutionContext {
 }
 
 describe('LandlordPermissionsGuard', () => {
-  it('allows accountants to read financial reports', async () => {
+  it('allows accountants to read tenant payments', async () => {
     const guard = new LandlordPermissionsGuard({} as PrismaService);
     const request = {
       organisationRole: MembershipRole.ACCOUNTANT,
       params: { organisationId: 'org-1' },
       method: 'GET',
       baseUrl: '/api/v1/organisations/org-1/landlord',
-      route: { path: '/reports/financial' },
+      route: { path: '/rent/payments' },
     } as Partial<Request>;
 
     await expect(guard.canActivate(requestContext(request))).resolves.toBe(true);
+  });
+
+  it('rejects accountant payment changes and other financial routes', async () => {
+    const guard = new LandlordPermissionsGuard({} as PrismaService);
+    const request = {
+      organisationRole: MembershipRole.ACCOUNTANT,
+      params: { organisationId: 'org-1' },
+      method: 'POST',
+      baseUrl: '/api/v1/organisations/org-1/landlord',
+      route: { path: '/rent/payments' },
+    } as Partial<Request>;
+
+    await expect(guard.canActivate(requestContext(request))).rejects.toThrow(
+      'Accountants can only view tenant payments',
+    );
+    await expect(guard.canActivate(requestContext({
+      ...request,
+      method: 'GET',
+      route: { path: '/reports/financial' },
+    }))).rejects.toThrow('Accountants can only view tenant payments');
   });
 
   it('rejects legacy staff until assigned a specific role', async () => {
@@ -86,7 +106,82 @@ describe('LandlordPermissionsGuard', () => {
     );
   });
 
-  it('prevents managers from accessing expense records', async () => {
+  it('allows managers to create properties', async () => {
+    const guard = new LandlordPermissionsGuard({} as PrismaService);
+    const request = {
+      organisationRole: MembershipRole.MANAGER,
+      user: { sub: 'manager-1' },
+      params: { organisationId: 'org-1' },
+      method: 'POST',
+      baseUrl: '/api/v1/organisations/org-1/landlord',
+      route: { path: '/properties' },
+      body: { name: 'Manager property' },
+    } as Partial<Request>;
+
+    await expect(guard.canActivate(requestContext(request))).resolves.toBe(true);
+  });
+
+  it('allows assigned maintenance staff to report completion with notes and photos', async () => {
+    const findFirst = vi.fn().mockResolvedValue({
+      id: 'request-1',
+      status: 'IN_PROGRESS',
+    });
+    const guard = new LandlordPermissionsGuard({
+      maintenanceRequest: { findFirst },
+    } as unknown as PrismaService);
+    const request = {
+      organisationRole: MembershipRole.MAINTENANCE_STAFF,
+      user: { sub: 'technician-1' },
+      params: { organisationId: 'org-1', requestId: 'request-1' },
+      method: 'PATCH',
+      baseUrl: '/api/v1/organisations/org-1/landlord',
+      route: { path: '/maintenance/:requestId' },
+      body: {
+        status: 'COMPLETION_REPORTED',
+        resolutionNotes: 'Replaced the damaged tap.',
+        completionPhotoFileIds: ['file-1'],
+      },
+    } as unknown as Partial<Request>;
+
+    await expect(guard.canActivate(requestContext(request))).resolves.toBe(true);
+    expect(findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: 'request-1',
+          assignedToUserId: 'technician-1',
+        }),
+      }),
+    );
+  });
+
+  it('does not allow maintenance staff to verify and close their own work', async () => {
+    const guard = new LandlordPermissionsGuard({
+      maintenanceRequest: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'request-1',
+          status: 'IN_PROGRESS',
+        }),
+      },
+    } as unknown as PrismaService);
+    const request = {
+      organisationRole: MembershipRole.MAINTENANCE_STAFF,
+      user: { sub: 'technician-1' },
+      params: { organisationId: 'org-1', requestId: 'request-1' },
+      method: 'PATCH',
+      baseUrl: '/api/v1/organisations/org-1/landlord',
+      route: { path: '/maintenance/:requestId' },
+      body: {
+        status: 'COMPLETED',
+        resolutionNotes: 'Finished.',
+      },
+    } as unknown as Partial<Request>;
+
+    await expect(guard.canActivate(requestContext(request))).rejects.toThrow(
+      'Maintenance staff may only start assigned work or report its completion',
+    );
+  });
+
+  it('allows managers to access assigned expense records', async () => {
     const guard = new LandlordPermissionsGuard({} as PrismaService);
     const request = {
       organisationRole: MembershipRole.MANAGER,
@@ -97,8 +192,27 @@ describe('LandlordPermissionsGuard', () => {
       route: { path: '/expenses' },
     } as Partial<Request>;
 
-    await expect(guard.canActivate(requestContext(request))).rejects.toThrow(
-      'Property managers cannot manage organisation access, billing, owners, or expenses',
+    await expect(guard.canActivate(requestContext(request))).resolves.toBe(true);
+  });
+
+  it('allows managers to read team data but not change membership roles', async () => {
+    const guard = new LandlordPermissionsGuard({} as PrismaService);
+    const request = {
+      organisationRole: MembershipRole.MANAGER,
+      user: { sub: 'manager-1' },
+      params: { organisationId: 'org-1', memberId: 'member-1' },
+      method: 'GET',
+      baseUrl: '/api/v1/organisations/org-1/landlord',
+      route: { path: '/team' },
+    } as Partial<Request>;
+
+    await expect(guard.canActivate(requestContext(request))).resolves.toBe(true);
+    await expect(guard.canActivate(requestContext({
+      ...request,
+      method: 'PATCH',
+      route: { path: '/team/:memberId' },
+    }))).rejects.toThrow(
+      'Property managers cannot manage team access, billing, or organisation owners',
     );
   });
 

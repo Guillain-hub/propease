@@ -5,15 +5,20 @@ import { SiteFooter } from "@/components/site-footer";
 import { SiteHeader } from "@/components/site-header";
 
 export function SiteShell({ children }: { children: React.ReactNode }) {
-  const isWorkspace = usePathname().startsWith("/dashboard");
+  const pathname = usePathname();
+  const isWorkspace = pathname.startsWith("/dashboard");
+  const isTenantMaintenance = pathname.startsWith("/tenant-maintenance");
+  const isTenantPortal = pathname.startsWith("/tenant-portal");
+  const isTenantLeaseReview = pathname.startsWith("/tenant-lease-review");
+  const isStandalone = isWorkspace || isTenantMaintenance || isTenantPortal || isTenantLeaseReview;
 
   return (
     <>
-      {!isWorkspace && <SiteHeader />}
-      <main className={isWorkspace ? "dashboard-site-main" : "site-main"}>
+      {!isStandalone && <SiteHeader />}
+      <main className={isWorkspace ? "dashboard-site-main" : isTenantMaintenance ? "tenant-maintenance-site-main" : isTenantPortal ? "tenant-portal-site-main" : isTenantLeaseReview ? "tenant-lease-review-site-main" : "site-main"}>
         {children}
       </main>
-      {!isWorkspace && <SiteFooter />}
+      {!isStandalone && <SiteFooter />}
     </>
   );
 }

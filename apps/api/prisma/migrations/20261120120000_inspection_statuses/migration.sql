@@ -1,0 +1,3 @@
+ALTER TYPE "inspection_status" ADD VALUE 'PENDING' BEFORE 'SCHEDULED';
+ALTER TYPE "inspection_status" ADD VALUE 'AWAITING_TENANT_REVIEW';
+ALTER TYPE "inspection_status" ADD VALUE 'DISPUTED';

@@ -9,22 +9,8 @@ import type { Request } from 'express';
 import { PrismaService } from '../database/prisma.service.js';
 
 const accountantRoutes = new Set([
-  'GET /properties',
-  'GET /units',
-  'GET /tenants',
-  'GET /tenancies',
-  'GET /rent/charges',
   'GET /rent/payments',
   'GET /rent/payments/:paymentId/receipt',
-  'GET /rent/deposits',
-  'GET /expenses',
-  'GET /utilities',
-  'GET /reports/financial',
-  'POST /rent/charges',
-  'POST /rent/payments',
-  'POST /rent/deposits/:depositId/transactions',
-  'POST /expenses',
-  'POST /utilities',
 ]);
 
 @Injectable()
@@ -52,19 +38,7 @@ export class LandlordPermissionsGuard implements CanActivate {
 
     if (role === MembershipRole.ACCOUNTANT) {
       if (accountantRoutes.has(`${method} ${landlordPath}`)) return true;
-      if (
-        method === 'POST' &&
-        /^\/rent\/(charges\/[^/]+\/void|payments\/[^/]+\/reverse)$/.test(landlordPath)
-      ) {
-        return true;
-      }
-      if (
-        method === 'POST' &&
-        /^\/(expenses|utilities)\/[^/]+\/(evidence|reverse)$/.test(landlordPath)
-      ) {
-        return true;
-      }
-      throw new ForbiddenException('Accountants can access financial records and reports only');
+      throw new ForbiddenException('Accountants can only view tenant payments');
     }
 
     if (role === MembershipRole.MAINTENANCE_STAFF) {
@@ -72,7 +46,11 @@ export class LandlordPermissionsGuard implements CanActivate {
         throw new ForbiddenException('Maintenance assignment is required');
       }
       if (method === 'GET' && landlordPath === '/maintenance') return true;
-      const requestId = landlordPath.match(/^\/maintenance\/([0-9a-f-]+)$/i)?.[1];
+      const requestParam = request.params.requestId;
+      const requestId =
+        typeof requestParam === 'string'
+          ? requestParam
+          : landlordPath.match(/^\/maintenance\/([0-9a-f-]+)$/i)?.[1];
       if (method === 'PATCH' && requestId) {
         const assignedRequest = await this.prisma.maintenanceRequest.findFirst({
           where: {
@@ -80,19 +58,34 @@ export class LandlordPermissionsGuard implements CanActivate {
             assignedToUserId: userId,
             unit: { property: { organisationId } },
           },
-          select: { id: true },
+          select: { id: true, status: true },
         });
         if (!assignedRequest) {
           throw new ForbiddenException('You can only update maintenance requests assigned to you');
         }
         const body = request.body as Record<string, unknown> | undefined;
-        const allowedKeys = new Set(['status', 'resolutionNotes']);
+        const transitions: Record<string, string[]> = {
+          ASSIGNED: ['IN_PROGRESS'],
+          IN_PROGRESS: ['COMPLETION_REPORTED'],
+        };
+        const allowedKeys = new Set([
+          'status',
+          'resolutionNotes',
+          'completionPhotoFileIds',
+        ]);
         if (
           !body ||
           Object.keys(body).some((key) => !allowedKeys.has(key)) ||
-          !['IN_PROGRESS', 'COMPLETED'].includes(String(body.status))
+          !transitions[assignedRequest.status]?.includes(String(body.status)) ||
+          body.status === 'COMPLETION_REPORTED' &&
+            (typeof body.resolutionNotes !== 'string' ||
+              body.resolutionNotes.trim().length < 2) ||
+          body.completionPhotoFileIds !== undefined &&
+            (!Array.isArray(body.completionPhotoFileIds) ||
+              body.completionPhotoFileIds.length > 6 ||
+              body.completionPhotoFileIds.some((fileId) => typeof fileId !== 'string'))
         ) {
-          throw new ForbiddenException('Maintenance staff may only update request progress and resolution notes');
+          throw new ForbiddenException('Maintenance staff may only start assigned work or report its completion');
         }
         return true;
       }
@@ -101,16 +94,12 @@ export class LandlordPermissionsGuard implements CanActivate {
 
     if (role === MembershipRole.MANAGER) {
       if (
-        landlordPath.startsWith('/team') ||
+        (landlordPath.startsWith('/team') && method !== 'GET') ||
         landlordPath.startsWith('/subscription') ||
         landlordPath.startsWith('/settings') ||
-        landlordPath.startsWith('/property-owners') ||
-        landlordPath.startsWith('/expenses')
+        landlordPath.startsWith('/property-owners')
       ) {
-        throw new ForbiddenException('Property managers cannot manage organisation access, billing, owners, or expenses');
-      }
-      if (method === 'POST' && landlordPath === '/properties') {
-        throw new ForbiddenException('Only owners and administrators can create properties');
+        throw new ForbiddenException('Property managers cannot manage team access, billing, or organisation owners');
       }
       if (userId && typeof organisationId === 'string') {
         await this.assertManagerAssignments(
@@ -308,7 +297,11 @@ export class LandlordPermissionsGuard implements CanActivate {
       }
     }
 
-    if (method === 'POST' && path === '/tenants' && ids.size === 0) return;
+    if (
+      method === 'POST' &&
+      (path === '/tenants' || path === '/properties') &&
+      ids.size === 0
+    ) return;
     if (method !== 'GET' && ids.size === 0) {
       throw new ForbiddenException('This operation requires an assigned property');
     }

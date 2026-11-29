@@ -1,4 +1,13 @@
-import { IsInt, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import {
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+} from 'class-validator';
 
 export class CreateUploadDto {
   @IsString()
@@ -14,4 +23,8 @@ export class CreateUploadDto {
   @Min(1)
   @Max(20 * 1024 * 1024)
   sizeBytes!: number;
+
+  @IsOptional()
+  @IsUUID('4')
+  tenancyId?: string;
 }

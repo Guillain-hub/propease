@@ -7,6 +7,7 @@ import {
 import { SubscriptionStatus } from '@prisma/client';
 import type { Request } from 'express';
 import { PrismaService } from '../database/prisma.service.js';
+import { SUBSCRIPTION_ENFORCEMENT_ENABLED } from './subscription-enforcement.js';
 import { ensureTrialSubscription } from './trial-subscription.js';
 
 function utcDate(value: Date): Date {
@@ -24,6 +25,8 @@ export class LandlordSubscriptionGuard implements CanActivate {
   constructor(private readonly prisma: PrismaService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    if (!SUBSCRIPTION_ENFORCEMENT_ENABLED) return true;
+
     const request = context.switchToHttp().getRequest<Request>();
     const route = request.path;
     const organisationId = request.params.organisationId;

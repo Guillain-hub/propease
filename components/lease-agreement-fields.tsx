@@ -101,6 +101,104 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
   },
 ];
 
+const stageFieldNames: Record<number, readonly FieldName[]> = {
+  1: [
+    "landlordName",
+    "landlordId",
+    "landlordIdPlace",
+    "landlordTel",
+    "tenantId",
+    "tenantIdPlace",
+    "currency",
+    "paymentMethod",
+    "paymentAccount",
+  ],
+  2: [
+    "advancePaid",
+    "advanceAmount",
+    "advanceStart",
+    "advanceEnd",
+    "lateFeeEnabled",
+    "lateDays",
+    "lateFee",
+    "depositPaid",
+    "depositPaidDate",
+    "utilityPayer",
+    "inspectionNoticeHours",
+    "maxOccupants",
+    "petsAllowed",
+    "subletAllowed",
+  ],
+  3: [
+    "renewalNoticeDays",
+    "holdoverNoticeDays",
+    "lateNoticeDays",
+    "depositReturnDays",
+    "tenantExitNoticeDays",
+    "earlyExitPenalty",
+    "breachFixDays",
+    "rentFixedMonths",
+    "increaseNoticeDays",
+    "witnessRequired",
+  ],
+};
+
+function isFieldVisible(field: FieldDefinition, values: LeaseAgreementFormValues) {
+  if (field.name === "paymentAccount" && values.paymentMethod === "CASH") return false;
+  if (
+    ["advanceAmount", "advanceStart", "advanceEnd"].includes(field.name) &&
+    values.advancePaid !== "true"
+  ) return false;
+  if (
+    ["lateDays", "lateFee", "lateNoticeDays"].includes(field.name) &&
+    values.lateFeeEnabled !== "true"
+  ) return false;
+  if (field.name === "depositPaidDate" && values.depositPaid !== "true") return false;
+  return true;
+}
+
+function isFieldValueValid(field: FieldDefinition, value: string) {
+  if (field.required && value === "") return false;
+  if (value === "") return true;
+  if (field.type === "number") {
+    const number = Number(value);
+    const minimum = field.min === undefined ? undefined : Number(field.min);
+    const maximum = field.max === undefined ? undefined : Number(field.max);
+    const step = field.step === undefined ? 1 : Number(field.step);
+    const stepBase = minimum ?? 0;
+    if (
+      !Number.isFinite(number) ||
+      (minimum !== undefined && number < minimum) ||
+      (maximum !== undefined && number > maximum) ||
+      Math.abs((number - stepBase) / step - Math.round((number - stepBase) / step)) > 1e-8
+    ) return false;
+  }
+  if (
+    field.type === "select" &&
+    !field.options?.some((option) => option.value === value)
+  ) return false;
+  if (field.type === "utility-payer" && !["LANDLORD", "TENANT"].includes(value)) {
+    return false;
+  }
+  if (field.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  return true;
+}
+
+export function getLeaseAgreementStageIssues(
+  stage: number,
+  values: LeaseAgreementFormValues,
+): string[] {
+  const allowedFields = stageFieldNames[stage];
+  if (!allowedFields) return [];
+  return groups.flatMap((group) =>
+    group.fields
+      .filter((field) => allowedFields.includes(field.name))
+      .filter((field) => isFieldVisible(field, values))
+      .filter((field) => !isFieldValueValid(field, values[field.name] ?? ""))
+      .map((field) => field.label),
+  );
+}
+
 export function defaultLeaseAgreementValues(currency: string): LeaseAgreementFormValues {
   return {
     landlordName: "",
@@ -240,21 +338,25 @@ export function serializeLeaseAgreementValues(
 export function LeaseAgreementFields({
   values,
   onChange,
+  stage,
 }: {
   values: LeaseAgreementFormValues;
   onChange: (name: FieldName, value: string) => void;
+  stage?: number;
 }) {
   return (
     <div className="lease-agreement-field-groups">
-      {groups.map((group) => (
-        <fieldset className="lease-agreement-field-group" key={group.title}>
-          <legend>{group.title}</legend>
-          <div className="property-onboarding-fields">
-            {group.fields.map((field) => {
-              if (field.name === "paymentAccount" && values.paymentMethod === "CASH") return null;
-              if (["advanceAmount", "advanceStart", "advanceEnd"].includes(field.name) && values.advancePaid !== "true") return null;
-              if (["lateDays", "lateFee", "lateNoticeDays"].includes(field.name) && values.lateFeeEnabled !== "true") return null;
-              if (field.name === "depositPaidDate" && values.depositPaid !== "true") return null;
+      {groups.map((group) => {
+        const fields = stage === undefined
+          ? group.fields
+          : group.fields.filter((field) => stageFieldNames[stage]?.includes(field.name));
+        if (!fields.length) return null;
+        return (
+          <fieldset className="lease-agreement-field-group" key={group.title}>
+            <legend>{group.title}</legend>
+            <div className="property-onboarding-fields">
+              {fields.map((field) => {
+              if (!isFieldVisible(field, values)) return null;
               const className = `landlord-field${field.wide ? " is-wide" : ""}`;
               if (field.type === "utility-payer") {
                 return (
@@ -321,10 +423,11 @@ export function LeaseAgreementFields({
                   )}
                 </label>
               );
-            })}
-          </div>
-        </fieldset>
-      ))}
+              })}
+            </div>
+          </fieldset>
+        );
+      })}
     </div>
   );
 }

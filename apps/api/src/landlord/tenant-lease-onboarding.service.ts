@@ -4,12 +4,15 @@ import {
   ForbiddenException,
   GoneException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   DepositStatus,
   DepositTransactionType,
+  InspectionType,
   LeaseStatus,
   MembershipRole,
   Prisma,
@@ -20,9 +23,15 @@ import {
 import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
+import { createTenantLeaseOfferEmail } from '../email/tenant-lease-offer-email.js';
 import { PdfService } from '../documents/pdf.service.js';
+import { TenantMaintenanceService } from './tenant-maintenance.service.js';
+import { ensureLeaseInspection } from './inspection-lifecycle.js';
+import { notifyLeaseInspectionCreated } from './inspection-notifications.js';
 import { assertWholeFrancsIfRwf } from './financial-amount.js';
 import {
+  CreateTenantLeaseAmendmentInput,
   CreateTenantLeaseOnboardingInput,
   LeaseAgreementFieldsInput,
   ResendTenantLeaseOnboardingInput,
@@ -36,6 +45,12 @@ const reviewManagers = new Set<MembershipRole>([
   MembershipRole.ACCOUNTANT,
 ]);
 const tokenLifetimeMs = 7 * 24 * 60 * 60 * 1000;
+const leasePdfOptions = {
+  fontFamily: 'Times',
+  titleFontSize: 24,
+  headingFontSize: 14,
+  bodyFontSize: 12,
+} as const;
 
 function assertCanManage(role?: MembershipRole): void {
   if (!role || !reviewManagers.has(role)) {
@@ -164,6 +179,13 @@ function reviewUrl(config: ConfigService, token: string): string {
   const url = new URL('/tenant-lease-review', base);
   url.searchParams.set('token', token);
   return url.toString();
+}
+
+function dashboardUrl(config: ConfigService, path = '/dashboard'): string {
+  const base =
+    config.get<string>('WEB_APP_URL')?.trim() ||
+    config.getOrThrow<string>('APP_ORIGINS').split(',')[0].trim();
+  return new URL(path, base).toString();
 }
 
 function snapshotJson(value: Prisma.JsonValue): Record<string, unknown> {
@@ -435,11 +457,15 @@ function snapshotSections(
 
 @Injectable()
 export class TenantLeaseOnboardingService {
+  private readonly logger = new Logger(TenantLeaseOnboardingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly email: EmailService,
     private readonly config: ConfigService,
     private readonly pdf: PdfService,
+    @Optional() private readonly tenantMaintenance?: TenantMaintenanceService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async create(
@@ -478,7 +504,12 @@ export class TenantLeaseOnboardingService {
               ? { assignments: { some: { userId: managerUserId } } }
               : {}),
           },
-          select: { id: true, name: true, address: true },
+          select: {
+            id: true,
+            name: true,
+            address: true,
+            organisation: { select: { currency: true } },
+          },
         });
         if (!property) {
           throw new NotFoundException(
@@ -499,6 +530,7 @@ export class TenantLeaseOnboardingService {
                 rentAmount: true,
                 depositAmount: true,
                 status: true,
+                utilityArrangement: true,
               },
             })
           : null;
@@ -637,6 +669,11 @@ export class TenantLeaseOnboardingService {
             tenantEmail: tenant.email!,
             tenantName: tenant.legalName,
             propertyName: property.name,
+            emailOffer: {
+              agreement,
+              currency: property.organisation.currency,
+              utilitiesResponsibility: unit?.utilityArrangement ?? null,
+            },
           };
         }
         const conflictingTenancy = await transaction.tenancy.findFirst({
@@ -702,7 +739,7 @@ export class TenantLeaseOnboardingService {
             startDate,
             endDate,
             rentAmount: new Prisma.Decimal(input.lease.rentAmount),
-            dueDay: input.lease.dueDay,
+            dueDay: startDate.getUTCDate(),
             paymentFrequency: input.lease.paymentFrequency.trim(),
             terms: input.lease.terms as Prisma.InputJsonValue | undefined,
             status: LeaseStatus.PENDING_TENANT_REVIEW,
@@ -745,6 +782,11 @@ export class TenantLeaseOnboardingService {
           tenantEmail: tenant.email!,
           tenantName: tenant.legalName,
           propertyName: property.name,
+          emailOffer: {
+            agreement,
+            currency: property.organisation.currency,
+            utilitiesResponsibility: unit?.utilityArrangement ?? null,
+          },
         };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
@@ -756,7 +798,10 @@ export class TenantLeaseOnboardingService {
       created.propertyName,
       token,
       expiresAt,
+      created.emailOffer,
     );
+    const maintenanceAccessSent =
+      await this.tenantMaintenance?.issueAccessForTenancy(created.tenancyId) ?? false;
     return {
       tenantId: created.tenantId,
       tenancyId: created.tenancyId,
@@ -764,6 +809,190 @@ export class TenantLeaseOnboardingService {
       onboardingId: created.onboardingId,
       status: created.status,
       expiresAt: created.expiresAt,
+      emailSent,
+      maintenanceAccessSent,
+    };
+  }
+
+  async createAmendment(
+    organisationId: string,
+    managerUserId: string,
+    role: MembershipRole | undefined,
+    leaseId: string,
+    input: CreateTenantLeaseAmendmentInput,
+  ) {
+    assertCanManage(role);
+    const startDate = asDate(input.lease.startDate);
+    const endDate = asDate(input.lease.endDate);
+    const now = new Date();
+    const today = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    if (startDate < today) {
+      throw new BadRequestException(
+        'A lease amendment cannot start in the past',
+      );
+    }
+    if (endDate < startDate) {
+      throw new BadRequestException(
+        'Lease end date must be on or after its start date',
+      );
+    }
+
+    const token = createReviewToken();
+    const expiresAt = new Date(Date.now() + tokenLifetimeMs);
+    const created = await this.prisma.$transaction(
+      async (transaction) => {
+        const lease = await transaction.lease.findFirst({
+          where: {
+            id: leaseId,
+            tenancy: {
+              property: {
+                organisationId,
+                ...(role === MembershipRole.MANAGER
+                  ? { assignments: { some: { userId: managerUserId } } }
+                  : {}),
+              },
+            },
+          },
+          include: {
+            tenancy: {
+              include: {
+                tenant: true,
+                property: {
+                  select: {
+                    id: true,
+                    name: true,
+                    address: true,
+                    organisation: { select: { currency: true } },
+                  },
+                },
+                unit: {
+                  select: {
+                    id: true,
+                    unitNumber: true,
+                    utilityArrangement: true,
+                  },
+                },
+                deposit: true,
+              },
+            },
+          },
+        });
+        if (!lease) {
+          throw new NotFoundException(
+            'Lease was not found in this organisation',
+          );
+        }
+        if (
+          lease.status !== LeaseStatus.ACTIVE &&
+          lease.status !== LeaseStatus.TENANT_ACCEPTED
+        ) {
+          throw new ConflictException(
+            'Only an active or tenant-accepted lease can be amended',
+          );
+        }
+        if (
+          lease.tenancy.status === TenancyStatus.ENDED ||
+          lease.tenancy.status === TenancyStatus.TERMINATED
+        ) {
+          throw new ConflictException(
+            'A lease for an ended tenancy cannot be amended',
+          );
+        }
+        const openAmendment = await transaction.lease.findFirst({
+          where: {
+            amendsLeaseId: lease.id,
+            status: {
+              in: [
+                LeaseStatus.PENDING_TENANT_REVIEW,
+                LeaseStatus.CHANGES_REQUESTED,
+                LeaseStatus.TENANT_ACCEPTED,
+              ],
+            },
+          },
+          select: { id: true },
+        });
+        if (openAmendment) {
+          throw new ConflictException(
+            'Resolve the existing lease amendment before proposing another',
+          );
+        }
+        await assertWholeFrancsIfRwf(transaction, organisationId, [
+          input.lease.rentAmount,
+          input.lease.depositAmount,
+        ]);
+
+        const amendment = await transaction.lease.create({
+          data: {
+            tenancyId: lease.tenancyId,
+            amendsLeaseId: lease.id,
+            startDate,
+            endDate,
+            rentAmount: new Prisma.Decimal(input.lease.rentAmount),
+            dueDay: startDate.getUTCDate(),
+            paymentFrequency: input.lease.paymentFrequency.trim(),
+            terms: input.lease.terms as Prisma.InputJsonValue | undefined,
+            status: LeaseStatus.PENDING_TENANT_REVIEW,
+          },
+        });
+        const onboarding =
+          await transaction.tenantLeaseOnboarding.create({
+            data: {
+              leaseId: amendment.id,
+              managerUserId,
+              tokenHash: tokenHash(token),
+              expiresAt,
+            },
+          });
+        const agreement = this.buildAgreement({
+          lease: amendment,
+          tenant: lease.tenancy.tenant,
+          property: lease.tenancy.property,
+          unit: lease.tenancy.unit,
+          tenancy: lease.tenancy,
+          depositAmount: input.lease.depositAmount,
+          version: 1,
+        });
+        await transaction.leaseAgreementSnapshot.create({
+          data: {
+            onboardingId: onboarding.id,
+            leaseId: amendment.id,
+            version: 1,
+            createdByUserId: managerUserId,
+            agreement: agreement as Prisma.InputJsonObject,
+          },
+        });
+        return {
+          leaseId: amendment.id,
+          onboardingId: onboarding.id,
+          status: amendment.status,
+          tenantEmail: lease.tenancy.tenant.email ?? '',
+          tenantName: lease.tenancy.tenant.legalName,
+          propertyName: lease.tenancy.property.name,
+          emailOffer: {
+            agreement,
+            currency: lease.tenancy.property.organisation.currency,
+            utilitiesResponsibility:
+              lease.tenancy.unit?.utilityArrangement ?? null,
+          },
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    const emailSent = await this.sendReviewEmail(
+      created.tenantEmail,
+      created.tenantName,
+      created.propertyName,
+      token,
+      expiresAt,
+      created.emailOffer,
+    );
+    return {
+      leaseId: created.leaseId,
+      onboardingId: created.onboardingId,
+      status: created.status,
+      expiresAt,
       emailSent,
     };
   }
@@ -834,6 +1063,7 @@ export class TenantLeaseOnboardingService {
     return this.pdf.renderDocument(
       'Residential Rental Agreement — Draft Preview',
       snapshotSections(agreement),
+      leasePdfOptions,
     );
   }
 
@@ -860,6 +1090,7 @@ export class TenantLeaseOnboardingService {
         snapshotJson(snapshot.agreement),
         snapshotSignature(snapshot.agreement),
       ),
+      leasePdfOptions,
     );
   }
 
@@ -909,6 +1140,7 @@ export class TenantLeaseOnboardingService {
     return this.pdf.renderDocument(
       `Signed lease agreement — version ${snapshot.version}`,
       snapshotSections(snapshotJson(snapshot.agreement), signature),
+      leasePdfOptions,
     );
   }
 
@@ -950,6 +1182,7 @@ export class TenantLeaseOnboardingService {
         snapshotJson(snapshot.agreement),
         snapshotSignature(snapshot.agreement),
       ),
+      leasePdfOptions,
     );
   }
 
@@ -1005,7 +1238,7 @@ export class TenantLeaseOnboardingService {
           ? LeaseStatus.CHANGES_REQUESTED
           : LeaseStatus.TENANT_DECLINED;
 
-    await this.prisma.$transaction(
+    const lifecycleInspection = await this.prisma.$transaction(
       async (transaction) => {
         const claimed = await transaction.tenantLeaseOnboarding.updateMany({
           where: {
@@ -1053,22 +1286,133 @@ export class TenantLeaseOnboardingService {
           if (tenancy.moveOutDate && tenancy.moveOutDate < today) {
             throw new ConflictException('This tenancy has already ended');
           }
-          const tenancyStatus =
-            tenancy.moveInDate <= today && onboarding.lease.startDate <= today
-              ? TenancyStatus.ACTIVE
-              : TenancyStatus.UPCOMING;
-          await transaction.tenancy.update({
-            where: { id: tenancy.id },
-            data: { status: tenancyStatus },
-          });
-          if (tenancy.unitId && tenancyStatus === TenancyStatus.ACTIVE) {
-            await transaction.unit.updateMany({
+          if (onboarding.lease.amendsLeaseId) {
+            const amendedLease = await transaction.lease.findFirst({
               where: {
-                id: tenancy.unitId,
-                status: { not: UnitStatus.ARCHIVED },
+                id: onboarding.lease.amendsLeaseId,
+                tenancyId: tenancy.id,
+                status: {
+                  in: [
+                    LeaseStatus.ACTIVE,
+                    LeaseStatus.TENANT_ACCEPTED,
+                    LeaseStatus.EXPIRED,
+                  ],
+                },
               },
-              data: { status: UnitStatus.OCCUPIED },
+              select: { id: true },
             });
+            if (!amendedLease) {
+              throw new ConflictException(
+                'The lease this amendment refers to is no longer current',
+              );
+            }
+            if (onboarding.lease.startDate <= today) {
+              const superseded = await transaction.lease.updateMany({
+                where: {
+                  id: amendedLease.id,
+                  status: {
+                    in: [
+                      LeaseStatus.ACTIVE,
+                      LeaseStatus.TENANT_ACCEPTED,
+                      LeaseStatus.EXPIRED,
+                    ],
+                  },
+                },
+                data: {
+                  status: LeaseStatus.TERMINATED,
+                  terminatedAt: now,
+                  terminationReason: `Superseded by approved lease amendment ${onboarding.leaseId}`,
+                },
+              });
+              if (superseded.count !== 1) {
+                throw new ConflictException(
+                  'The lease this amendment refers to is no longer current',
+                );
+              }
+            }
+
+            if (onboarding.lease.startDate <= today) {
+              const agreement = snapshotJson(snapshot.agreement);
+              const agreementLease =
+                agreement.lease && typeof agreement.lease === 'object'
+                  ? (agreement.lease as Record<string, unknown>)
+                  : {};
+              const depositAmount = agreementLease.depositAmount;
+              if (
+                typeof depositAmount !== 'string' &&
+                typeof depositAmount !== 'number'
+              ) {
+                throw new ConflictException(
+                  'The approved lease deposit amount is invalid',
+                );
+              }
+              const deposit = await transaction.deposit.findUnique({
+                where: { tenancyId: tenancy.id },
+                select: { id: true },
+              });
+              if (deposit) {
+                await transaction.deposit.update({
+                  where: { tenancyId: tenancy.id },
+                  data: {
+                    requiredAmount: new Prisma.Decimal(String(depositAmount)),
+                  },
+                });
+              } else {
+                await transaction.deposit.create({
+                  data: {
+                    tenancyId: tenancy.id,
+                    requiredAmount: new Prisma.Decimal(String(depositAmount)),
+                    receivedAmount: new Prisma.Decimal(0),
+                    heldBalance: new Prisma.Decimal(0),
+                    status: DepositStatus.NOT_RECEIVED,
+                  },
+                });
+              }
+              if (tenancy.unitId) {
+                await transaction.unit.updateMany({
+                  where: {
+                    id: tenancy.unitId,
+                    status: { not: UnitStatus.ARCHIVED },
+                  },
+                  data: {
+                    rentAmount: onboarding.lease.rentAmount,
+                    depositAmount: new Prisma.Decimal(String(depositAmount)),
+                  },
+                });
+              }
+            }
+          } else {
+            const tenancyStatus =
+              tenancy.moveInDate <= today && onboarding.lease.startDate <= today
+                ? TenancyStatus.ACTIVE
+                : TenancyStatus.UPCOMING;
+            await transaction.tenancy.update({
+              where: { id: tenancy.id },
+              data: { status: tenancyStatus },
+            });
+            if (tenancy.unitId) {
+              const agreement = snapshotJson(snapshot.agreement);
+              const agreementLease =
+                agreement.lease && typeof agreement.lease === 'object'
+                  ? (agreement.lease as Record<string, unknown>)
+                  : {};
+              const depositAmount = agreementLease.depositAmount;
+              await transaction.unit.updateMany({
+                where: {
+                  id: tenancy.unitId,
+                  status: { not: UnitStatus.ARCHIVED },
+                },
+                data: {
+                  ...(tenancyStatus === TenancyStatus.ACTIVE
+                    ? { status: UnitStatus.OCCUPIED }
+                    : {}),
+                  rentAmount: onboarding.lease.rentAmount,
+                  ...(depositAmount !== undefined && depositAmount !== null
+                    ? { depositAmount: new Prisma.Decimal(String(depositAmount)) }
+                    : {}),
+                },
+              });
+            }
           }
           await transaction.leaseAgreementSnapshot.create({
             data: {
@@ -1085,7 +1429,10 @@ export class TenantLeaseOnboardingService {
               } as Prisma.InputJsonObject,
             },
           });
-        } else if (input.response === TenantLeaseReviewAction.DECLINED) {
+        } else if (
+          input.response === TenantLeaseReviewAction.DECLINED &&
+          !onboarding.lease.amendsLeaseId
+        ) {
           await transaction.tenancy.update({
             where: { id: onboarding.lease.tenancyId },
             data: { status: TenancyStatus.TERMINATED },
@@ -1119,8 +1466,37 @@ export class TenantLeaseOnboardingService {
             } satisfies Prisma.InputJsonObject,
           },
         });
+        if (
+          input.response === TenantLeaseReviewAction.ACCEPTED &&
+          status === LeaseStatus.ACTIVE &&
+          !onboarding.lease.amendsLeaseId
+        ) {
+          return ensureLeaseInspection(
+            transaction,
+            onboarding.leaseId,
+            InspectionType.MOVE_IN,
+          );
+        }
+        return null;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    if (lifecycleInspection) {
+      if (!this.notifications) {
+        throw new Error('Inspection notifications are unavailable');
+      }
+      await notifyLeaseInspectionCreated(
+        this.notifications,
+        lifecycleInspection,
+      );
+    }
+
+    await this.sendResponseEmails(
+      onboarding,
+      input.response,
+      input.message,
+      token,
     );
 
     return {
@@ -1171,10 +1547,19 @@ export class TenantLeaseOnboardingService {
                   include: {
                     tenant: true,
                     property: {
-                      select: { id: true, name: true, address: true },
+                      select: {
+                        id: true,
+                        name: true,
+                        address: true,
+                        organisation: { select: { currency: true } },
+                      },
                     },
                     unit: {
-                      select: { id: true, unitNumber: true },
+                      select: {
+                        id: true,
+                        unitNumber: true,
+                        utilityArrangement: true,
+                      },
                     },
                     deposit: true,
                   },
@@ -1200,6 +1585,9 @@ export class TenantLeaseOnboardingService {
         const hasEdits = Object.values(input).some(
           (value) => value !== undefined,
         );
+        if (!onboarding.snapshots[0]) {
+          throw new ConflictException('No agreement snapshot is available');
+        }
         const current = onboarding.lease;
         const tenant = current.tenancy.tenant;
         const latestAgreement = onboarding.snapshots[0]
@@ -1221,6 +1609,12 @@ export class TenantLeaseOnboardingService {
         );
         const lease = current;
         const tenancy = current.tenancy;
+        const previousAgreement = snapshotJson(onboarding.snapshots[0].agreement);
+        const previousAgreementLease =
+          previousAgreement.lease &&
+          typeof previousAgreement.lease === 'object'
+            ? (previousAgreement.lease as Record<string, unknown>)
+            : {};
         const startDate = input.lease?.startDate
           ? asDate(input.lease.startDate)
           : lease.startDate;
@@ -1288,6 +1682,9 @@ export class TenantLeaseOnboardingService {
           input.lease?.rentAmount ?? lease.rentAmount.toString();
         const depositAmount =
           input.lease?.depositAmount ??
+          (typeof previousAgreementLease.depositAmount === 'string'
+            ? previousAgreementLease.depositAmount
+            : undefined) ??
           current.tenancy.deposit?.requiredAmount.toString() ??
           '0';
         await assertWholeFrancsIfRwf(transaction, organisationId, [
@@ -1300,7 +1697,7 @@ export class TenantLeaseOnboardingService {
             startDate,
             endDate,
             rentAmount: new Prisma.Decimal(rentAmount),
-            dueDay: input.lease?.dueDay,
+            dueDay: startDate.getUTCDate(),
             paymentFrequency:
               input.lease?.paymentFrequency?.trim() || undefined,
             terms: input.lease?.terms
@@ -1309,15 +1706,17 @@ export class TenantLeaseOnboardingService {
             status: LeaseStatus.PENDING_TENANT_REVIEW,
           },
         });
-        await transaction.tenancy.update({
-          where: { id: tenancy.id },
-          data: {
-            moveInDate,
-            moveOutDate,
-            status: TenancyStatus.UPCOMING,
-          },
-        });
-        if (current.tenancy.deposit) {
+        if (!current.amendsLeaseId) {
+          await transaction.tenancy.update({
+            where: { id: tenancy.id },
+            data: {
+              moveInDate,
+              moveOutDate,
+              status: TenancyStatus.UPCOMING,
+            },
+          });
+        }
+        if (!current.amendsLeaseId && current.tenancy.deposit) {
           await transaction.deposit.update({
             where: { tenancyId: tenancy.id },
             data: {
@@ -1339,26 +1738,29 @@ export class TenantLeaseOnboardingService {
               responseNote: null,
             },
           });
+        const nextVersion = (onboarding.snapshots[0]?.version ?? 0) + 1;
+        const agreement = hasEdits
+          ? this.buildAgreement({
+              lease: updatedLease,
+              tenant: updatedTenant,
+              property: current.tenancy.property,
+              unit: current.tenancy.unit,
+              tenancy: {
+                ...tenancy,
+                moveInDate,
+                moveOutDate,
+              },
+              depositAmount,
+              agreementFields,
+              version: nextVersion,
+            })
+          : (previousAgreement as Prisma.JsonObject);
         if (hasEdits) {
-          const agreement = this.buildAgreement({
-            lease: updatedLease,
-            tenant: updatedTenant,
-            property: current.tenancy.property,
-            unit: current.tenancy.unit,
-            tenancy: {
-              ...tenancy,
-              moveInDate,
-              moveOutDate,
-            },
-            depositAmount,
-            agreementFields,
-            version: (onboarding.snapshots[0]?.version ?? 0) + 1,
-          });
           await transaction.leaseAgreementSnapshot.create({
             data: {
               onboardingId: onboarding.id,
               leaseId: lease.id,
-              version: (onboarding.snapshots[0]?.version ?? 0) + 1,
+              version: nextVersion,
               createdByUserId: managerUserId,
               agreement: agreement as Prisma.InputJsonObject,
             },
@@ -1368,12 +1770,22 @@ export class TenantLeaseOnboardingService {
           tenantEmail: updatedTenant.email ?? '',
           tenantName: updatedTenant.legalName,
           propertyName: current.tenancy.property.name,
+          emailOffer: {
+            agreement,
+            currency: current.tenancy.property.organisation.currency,
+            utilitiesResponsibility:
+              current.tenancy.unit?.utilityArrangement ?? null,
+          },
           leaseId: updatedLease.id,
           onboardingId: updatedOnboarding.id,
           generation: nextGeneration,
         };
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 10_000,
+        timeout: 20_000,
+      },
     );
     const emailSent = await this.sendReviewEmail(
       updated.tenantEmail,
@@ -1381,6 +1793,7 @@ export class TenantLeaseOnboardingService {
       updated.propertyName,
       token,
       expiresAt,
+      updated.emailOffer,
     );
     return {
       leaseId: updated.leaseId,
@@ -1399,14 +1812,15 @@ export class TenantLeaseOnboardingService {
     const onboarding = await this.prisma.tenantLeaseOnboarding.findUnique({
       where: { tokenHash: tokenHash(token) },
       include: {
+        manager: { select: { id: true, email: true, name: true } },
         lease: {
           include: {
             tenancy: {
               select: {
                 id: true,
                 propertyId: true,
-                property: { select: { organisationId: true } },
-                tenant: { select: { legalName: true } },
+                property: { select: { organisationId: true, name: true } },
+                tenant: { select: { legalName: true, email: true } },
               },
             },
           },
@@ -1567,26 +1981,159 @@ export class TenantLeaseOnboardingService {
     propertyName: string,
     token: string,
     expiresAt: Date,
+    emailOffer: {
+      agreement: Prisma.JsonObject;
+      currency: string;
+      utilitiesResponsibility: string | null;
+    },
   ): Promise<boolean> {
-    if (!email) return false;
+    if (!email) {
+      this.logger.warn(
+        `Cannot send lease review email for ${propertyName}: tenant email is empty`,
+      );
+      return false;
+    }
     try {
       const url = reviewUrl(this.config, token);
-      await this.email.send(
-        email,
-        `Review your lease for ${propertyName}`,
-        [
-          `Hello ${tenantName},`,
-          '',
-          `Your lease offer for ${propertyName} is ready for review.`,
-          `Review it securely here: ${url}`,
-          '',
-          `This link expires on ${expiresAt.toISOString()}.`,
-          'If you were not expecting this offer, contact your property manager.',
-        ].join('\n'),
+      const agreement = snapshotJson(emailOffer.agreement);
+      const objectValue = (value: unknown): Record<string, unknown> =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : {};
+      const tenant = objectValue(agreement.tenant);
+      const property = objectValue(agreement.property);
+      const rentalSpace = objectValue(agreement.rentalSpace);
+      const lease = objectValue(agreement.lease);
+      const message = createTenantLeaseOfferEmail({
+        tenantName: String(tenant.legalName ?? tenantName),
+        propertyName: String(property.name ?? propertyName),
+        unitLabel: String(rentalSpace.label ?? 'Entire property'),
+        propertyAddress: String(property.address ?? ''),
+        currency: emailOffer.currency,
+        rentAmount: String(lease.rentAmount ?? ''),
+        depositAmount: String(lease.depositAmount ?? '0'),
+        startDate: String(lease.startDate ?? ''),
+        endDate: String(lease.endDate ?? ''),
+        paymentFrequency: String(lease.paymentFrequency ?? 'Monthly'),
+        dueDay:
+          typeof lease.dueDay === 'number' && Number.isFinite(lease.dueDay)
+            ? lease.dueDay
+            : 1,
+        utilitiesResponsibility: emailOffer.utilitiesResponsibility,
+        additionalTerms: lease.terms,
+        reviewUrl: url,
+        expiresAt,
+      });
+      await this.email.send(email, message.subject, message.text, message.html);
+      this.logger.log(
+        `Lease review email successfully sent to ${email} for ${propertyName}`,
       );
       return true;
-    } catch {
+    } catch (error) {
+      this.logger.error(
+        `Failed to send lease review email to ${email} for ${propertyName}: ${error instanceof Error ? error.message : String(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
       return false;
+    }
+  }
+
+  private async sendResponseEmails(
+    onboarding: {
+      id: string;
+      manager?: { name?: string | null; email?: string | null } | null;
+      lease: {
+        id: string;
+        tenancy: {
+          property: { name?: string | null };
+          tenant: { legalName?: string | null; email?: string | null };
+        };
+      };
+    },
+    action: TenantLeaseReviewAction,
+    message?: string,
+    token?: string,
+  ): Promise<void> {
+    const propertyName =
+      onboarding.lease.tenancy.property.name || 'your property';
+    const tenantName =
+      onboarding.lease.tenancy.tenant.legalName || 'The tenant';
+    const tenantEmail = onboarding.lease.tenancy.tenant.email?.trim();
+    const managerEmail = onboarding.manager?.email?.trim();
+    const managerName = onboarding.manager?.name || 'Property Manager';
+
+    try {
+      if (action === TenantLeaseReviewAction.ACCEPTED) {
+        if (managerEmail) {
+          const subject = `Lease accepted: ${tenantName} for ${propertyName}`;
+          const text = [
+            `Hello ${managerName},`,
+            '',
+            `${tenantName} has accepted the lease offer for ${propertyName}.`,
+            'The agreed rent price and tenancy status have been updated in your PropEase workspace.',
+            '',
+            `View your dashboard: ${dashboardUrl(this.config)}`,
+          ].join('\n');
+          await this.email.send(managerEmail, subject, text);
+          this.logger.log(
+            `Lease acceptance notification email sent to manager (${managerEmail})`,
+          );
+        }
+        if (tenantEmail && token) {
+          const url = reviewUrl(this.config, token);
+          const subject = `Lease confirmed: ${propertyName}`;
+          const text = [
+            `Hello ${tenantName},`,
+            '',
+            `You have accepted the lease agreement for ${propertyName}. Your tenancy is confirmed.`,
+            `You can access and download your signed agreement at any time here: ${url}`,
+          ].join('\n');
+          await this.email.send(tenantEmail, subject, text);
+          this.logger.log(
+            `Lease confirmation email sent to tenant (${tenantEmail})`,
+          );
+        }
+      } else if (action === TenantLeaseReviewAction.CHANGES_REQUESTED) {
+        if (managerEmail) {
+          const subject = `Changes requested by ${tenantName} for ${propertyName}`;
+          const text = [
+            `Hello ${managerName},`,
+            '',
+            `${tenantName} has reviewed the lease offer for ${propertyName} and requested changes.`,
+            '',
+            `Note from tenant:`,
+            `"${message?.trim() || 'No note provided'}"`,
+            '',
+            `You can update and resend the lease offer from your dashboard: ${dashboardUrl(this.config)}`,
+          ].join('\n');
+          await this.email.send(managerEmail, subject, text);
+          this.logger.log(
+            `Lease change request notification email sent to manager (${managerEmail})`,
+          );
+        }
+      } else if (action === TenantLeaseReviewAction.DECLINED) {
+        if (managerEmail) {
+          const subject = `Lease offer declined: ${tenantName} for ${propertyName}`;
+          const text = [
+            `Hello ${managerName},`,
+            '',
+            `${tenantName} has declined the lease offer for ${propertyName}.`,
+            message?.trim() ? `\nReason provided:\n"${message.trim()}"` : '',
+            '',
+            `View your dashboard: ${dashboardUrl(this.config)}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          await this.email.send(managerEmail, subject, text);
+          this.logger.log(
+            `Lease decline notification email sent to manager (${managerEmail})`,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.error(
+        `Failed to send lease response notification email for onboarding ${onboarding.id}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 

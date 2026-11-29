@@ -5,6 +5,7 @@ import {
   Prisma,
   TenantLeaseReviewAction,
   TenancyStatus,
+  UnitStatus,
 } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,6 +16,7 @@ import {
   CreateTenantLeaseOnboardingInput,
   LeaseAgreementFieldsInput,
 } from './dto/tenant-lease-onboarding.dto.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import { TenantLeaseOnboardingService } from './tenant-lease-onboarding.service.js';
 
 function serviceWith(
@@ -28,6 +30,11 @@ function serviceWith(
     ...overrides,
   };
   const email = { send: vi.fn().mockResolvedValue(undefined) };
+  const notifications = {
+    createInApp: vi.fn().mockResolvedValue({}),
+    enqueueEmail: vi.fn().mockResolvedValue(undefined),
+    sendDirectEmail: vi.fn().mockResolvedValue(undefined),
+  };
   const config = {
     get: (key: string) =>
       key === 'WEB_APP_URL' ? 'https://app.example.test' : undefined,
@@ -40,10 +47,13 @@ function serviceWith(
       email as unknown as EmailService,
       config as unknown as ConfigService,
       pdf as unknown as PdfService,
+      undefined,
+      notifications as unknown as NotificationsService,
     ),
     prisma,
     email,
     pdf,
+    notifications,
   };
 }
 
@@ -214,6 +224,101 @@ describe('TenantLeaseOnboardingService', () => {
     expect(propertyModel.findFirst).toHaveBeenCalledTimes(1);
   });
 
+  it('creates an amendment offer without changing the current lease', async () => {
+    const now = new Date();
+    const startDate = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const currentLease = {
+      id: 'lease-current',
+      tenancyId: 'tenancy-1',
+      status: LeaseStatus.ACTIVE,
+      tenancy: {
+        id: 'tenancy-1',
+        status: TenancyStatus.ACTIVE,
+        moveInDate: startDate,
+        moveOutDate: null,
+        rentalSpaceLabel: null,
+        tenant: {
+          id: 'tenant-1',
+          legalName: 'Alex Tenant',
+          email: 'alex@example.test',
+          phone: null,
+          emergencyContactName: null,
+          emergencyContactPhone: null,
+        },
+        property: {
+          id: 'property-1',
+          name: 'Main Street',
+          address: '1 Main Street',
+          organisation: { currency: 'RWF' },
+        },
+        unit: null,
+        deposit: { requiredAmount: new Prisma.Decimal('1200') },
+      },
+    };
+    const amendment = {
+      id: 'lease-amendment-1',
+      status: LeaseStatus.PENDING_TENANT_REVIEW,
+      startDate,
+      endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
+      rentAmount: new Prisma.Decimal('1300'),
+      dueDay: 1,
+      paymentFrequency: 'MONTHLY',
+      terms: {},
+    };
+    const tx = {
+      lease: {
+        findFirst: vi.fn()
+          .mockResolvedValueOnce(currentLease)
+          .mockResolvedValueOnce(null),
+        create: vi.fn().mockResolvedValue(amendment),
+        update: vi.fn(),
+      },
+      tenantLeaseOnboarding: {
+        create: vi.fn().mockResolvedValue({ id: 'onboarding-amendment-1' }),
+      },
+      leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const { service } = serviceWith(tx);
+
+    const result = await service.createAmendment(
+      'organisation-1',
+      'manager-1',
+      MembershipRole.OWNER,
+      'lease-current',
+      {
+        lease: {
+          startDate: startDate.toISOString().slice(0, 10),
+          endDate: amendment.endDate.toISOString().slice(0, 10),
+          rentAmount: '1300',
+          depositAmount: '1400',
+          dueDay: 1,
+          paymentFrequency: 'MONTHLY',
+          terms: {},
+        },
+      },
+    );
+
+    expect(result).toMatchObject({
+      leaseId: 'lease-amendment-1',
+      onboardingId: 'onboarding-amendment-1',
+      status: LeaseStatus.PENDING_TENANT_REVIEW,
+      emailSent: true,
+    });
+    expect(tx.lease.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenancyId: 'tenancy-1',
+          amendsLeaseId: 'lease-current',
+          status: LeaseStatus.PENDING_TENANT_REVIEW,
+          rentAmount: new Prisma.Decimal('1300'),
+        }),
+      }),
+    );
+    expect(tx.lease.update).not.toHaveBeenCalled();
+  });
+
   it('creates a property-level offer without a synthetic unit and stores only a token hash', async () => {
     const tx = {
       property: {
@@ -221,6 +326,7 @@ describe('TenantLeaseOnboardingService', () => {
           id: 'property-1',
           name: 'Standalone house',
           address: '1 Main Street',
+          organisation: { currency: 'RWF' },
         }),
       },
       unit: { findFirst: vi.fn() },
@@ -363,12 +469,15 @@ describe('TenantLeaseOnboardingService', () => {
     expect(savedHash).toMatch(/^[a-f0-9]{64}$/);
     expect(email.send).toHaveBeenCalledWith(
       'alex@example.test',
-      expect.any(String),
-      expect.stringContaining(
-        'https://app.example.test/tenant-lease-review?token=',
-      ),
+      'Your Lease Agreement for Standalone house',
+      expect.stringContaining('https://app.example.test/tenant-lease-review?token='),
+      expect.stringContaining('Your Lease Agreement for Standalone house'),
     );
     expect(email.send.mock.calls[0][2]).not.toContain(savedHash);
+    expect(email.send.mock.calls[0][3]).toContain('Monthly rent');
+    expect(email.send.mock.calls[0][3]).toContain(
+      'Review Your Lease Agreement',
+    );
   });
 
   it('creates a reviewed lease for an existing tenancy without duplicating it', async () => {
@@ -394,6 +503,7 @@ describe('TenantLeaseOnboardingService', () => {
           id: 'property-1',
           name: 'Standalone house',
           address: '1 Main Street',
+          organisation: { currency: 'RWF' },
         }),
       },
       unit: { findFirst: vi.fn() },
@@ -458,8 +568,9 @@ describe('TenantLeaseOnboardingService', () => {
     expect(tx.lease.create).toHaveBeenCalled();
     expect(email.send).toHaveBeenCalledWith(
       'alex@example.test',
-      expect.any(String),
+      'Your Lease Agreement for Standalone house',
       expect.stringContaining('/tenant-lease-review?token='),
+      expect.stringContaining('Review Your Lease Agreement'),
     );
   });
 
@@ -593,6 +704,159 @@ describe('TenantLeaseOnboardingService', () => {
     expect(tx.unit.updateMany).not.toHaveBeenCalled();
   });
 
+  it('replaces the current lease and applies approved deposit terms immediately', async () => {
+    const now = new Date();
+    const today = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const onboarding = {
+      id: 'onboarding-amendment-1',
+      leaseId: 'lease-amendment-1',
+      generation: 1,
+      managerUserId: 'manager-1',
+      responseAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      lease: {
+        id: 'lease-amendment-1',
+        amendsLeaseId: 'lease-current',
+        tenancyId: 'tenancy-1',
+        status: LeaseStatus.PENDING_TENANT_REVIEW,
+        startDate: today,
+        endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
+        tenancy: {
+          id: 'tenancy-1',
+          tenant: { legalName: 'Alex Tenant' },
+          property: { organisationId: 'organisation-1' },
+        },
+      },
+      snapshots: [{
+        version: 1,
+        agreement: { lease: { depositAmount: '1500' } },
+      }],
+    };
+    const tx = {
+      tenantLeaseOnboarding: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      lease: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findFirst: vi.fn().mockResolvedValue({ id: 'lease-current' }),
+      },
+      tenancy: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tenancy-1',
+          unitId: null,
+          moveInDate: today,
+          moveOutDate: null,
+        }),
+      },
+      deposit: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'deposit-1' }),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
+      notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
+    };
+    const { service } = serviceWith(tx, {
+      tenantLeaseOnboarding: {
+        findUnique: vi.fn().mockResolvedValue(onboarding),
+      },
+    });
+
+    const result = await service.respond('a-secret-token', {
+      response: TenantLeaseReviewAction.ACCEPTED,
+      signatureName: 'Alex Tenant',
+      signatureConsent: true,
+    });
+
+    expect(result.status).toBe(LeaseStatus.ACTIVE);
+    expect(tx.lease.updateMany).toHaveBeenCalledTimes(2);
+    expect(tx.lease.updateMany).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'lease-current' }),
+        data: expect.objectContaining({
+          status: LeaseStatus.TERMINATED,
+          terminationReason: 'Superseded by approved lease amendment lease-amendment-1',
+        }),
+      }),
+    );
+    expect(tx.deposit.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { requiredAmount: new Prisma.Decimal('1500') },
+      }),
+    );
+  });
+
+  it('keeps current lease and deposit terms until a future amendment starts', async () => {
+    const now = new Date();
+    const futureStartDate = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
+    );
+    const onboarding = {
+      id: 'onboarding-amendment-1',
+      leaseId: 'lease-amendment-1',
+      generation: 1,
+      managerUserId: 'manager-1',
+      responseAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      lease: {
+        id: 'lease-amendment-1',
+        amendsLeaseId: 'lease-current',
+        tenancyId: 'tenancy-1',
+        status: LeaseStatus.PENDING_TENANT_REVIEW,
+        startDate: futureStartDate,
+        endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
+        tenancy: {
+          id: 'tenancy-1',
+          tenant: { legalName: 'Alex Tenant' },
+          property: { organisationId: 'organisation-1' },
+        },
+      },
+      snapshots: [{
+        version: 1,
+        agreement: { lease: { depositAmount: '1500' } },
+      }],
+    };
+    const tx = {
+      tenantLeaseOnboarding: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      lease: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findFirst: vi.fn().mockResolvedValue({ id: 'lease-current' }),
+      },
+      tenancy: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tenancy-1',
+          unitId: null,
+          moveInDate: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())),
+          moveOutDate: null,
+        }),
+      },
+      deposit: { findUnique: vi.fn(), update: vi.fn(), create: vi.fn() },
+      leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
+      notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
+    };
+    const { service } = serviceWith(tx, {
+      tenantLeaseOnboarding: {
+        findUnique: vi.fn().mockResolvedValue(onboarding),
+      },
+    });
+
+    const result = await service.respond('a-secret-token', {
+      response: TenantLeaseReviewAction.ACCEPTED,
+      signatureName: 'Alex Tenant',
+      signatureConsent: true,
+    });
+
+    expect(result.status).toBe(LeaseStatus.TENANT_ACCEPTED);
+    expect(tx.lease.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.deposit.findUnique).not.toHaveBeenCalled();
+    expect(tx.deposit.update).not.toHaveBeenCalled();
+    expect(tx.deposit.create).not.toHaveBeenCalled();
+  });
+
   it('releases the reserved tenancy when a tenant declines a lease offer', async () => {
     const now = new Date();
     const onboarding = {
@@ -641,6 +905,52 @@ describe('TenantLeaseOnboardingService', () => {
     });
   });
 
+  it('keeps the existing tenancy when a tenant declines an amendment', async () => {
+    const now = new Date();
+    const onboarding = {
+      id: 'onboarding-amendment-1',
+      leaseId: 'lease-amendment-1',
+      generation: 1,
+      managerUserId: 'manager-1',
+      responseAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      lease: {
+        id: 'lease-amendment-1',
+        amendsLeaseId: 'lease-current',
+        tenancyId: 'tenancy-1',
+        status: LeaseStatus.PENDING_TENANT_REVIEW,
+        startDate: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)),
+        endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
+        tenancy: {
+          id: 'tenancy-1',
+          tenant: { legalName: 'Alex Tenant' },
+          property: { organisationId: 'organisation-1' },
+        },
+      },
+      snapshots: [{ version: 1, agreement: { version: 1 } }],
+    };
+    const tx = {
+      tenantLeaseOnboarding: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      lease: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      tenancy: { update: vi.fn() },
+      notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
+    };
+    const { service } = serviceWith(tx, {
+      tenantLeaseOnboarding: {
+        findUnique: vi.fn().mockResolvedValue(onboarding),
+      },
+    });
+
+    const result = await service.respond('a-secret-token', {
+      response: TenantLeaseReviewAction.DECLINED,
+    });
+
+    expect(result.status).toBe(LeaseStatus.TENANT_DECLINED);
+    expect(tx.tenancy.update).not.toHaveBeenCalled();
+  });
+
   it('creates a new immutable snapshot when a manager updates and resends an offer', async () => {
     const lease = {
       id: 'lease-1',
@@ -671,6 +981,7 @@ describe('TenantLeaseOnboardingService', () => {
           id: 'property-1',
           name: 'Standalone house',
           address: '1 Main Street',
+          organisation: { currency: 'RWF' },
         },
         unit: null,
         deposit: {
@@ -686,7 +997,25 @@ describe('TenantLeaseOnboardingService', () => {
       leaseId: 'lease-1',
       generation: 1,
       lease,
-      snapshots: [{ version: 1, agreement: {} }],
+      snapshots: [
+        {
+          version: 1,
+          agreement: {
+            tenant: { legalName: 'Alex Tenant' },
+            property: { name: 'Standalone house', address: '1 Main Street' },
+            rentalSpace: { label: 'Standalone house' },
+            lease: {
+              startDate: '2027-01-01',
+              endDate: '2027-12-31',
+              rentAmount: '1200',
+              depositAmount: '1200',
+              dueDay: 1,
+              paymentFrequency: 'MONTHLY',
+              terms: {},
+            },
+          },
+        },
+      ],
     };
     const tx = {
       tenantLeaseOnboarding: {
@@ -709,7 +1038,7 @@ describe('TenantLeaseOnboardingService', () => {
       deposit: { update: vi.fn().mockResolvedValue({}) },
       leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
     };
-    const { service, email } = serviceWith(tx);
+    const { service, email, prisma } = serviceWith(tx);
 
     const result = await service.resend(
       'organisation-1',
@@ -751,5 +1080,146 @@ describe('TenantLeaseOnboardingService', () => {
       }),
     );
     expect(email.send).toHaveBeenCalled();
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
+  });
+
+  it('updates unit rentAmount and depositAmount when a tenant accepts a lease offer and sends notification emails', async () => {
+    const now = new Date();
+    const today = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const onboarding = {
+      id: 'onboarding-unit-1',
+      leaseId: 'lease-unit-1',
+      generation: 1,
+      managerUserId: 'manager-1',
+      responseAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      manager: { id: 'manager-1', email: 'manager@example.test', name: 'Alice Manager' },
+      lease: {
+        id: 'lease-unit-1',
+        tenancyId: 'tenancy-unit-1',
+        status: LeaseStatus.PENDING_TENANT_REVIEW,
+        startDate: today,
+        endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
+        rentAmount: new Prisma.Decimal('350000'),
+        tenancy: {
+          id: 'tenancy-unit-1',
+          property: { organisationId: 'organisation-1', name: 'Hilltop Plaza' },
+          tenant: { legalName: 'Bob Tenant', email: 'bob@example.test' },
+        },
+      },
+      snapshots: [
+        {
+          version: 1,
+          agreement: {
+            lease: {
+              rentAmount: '350000',
+              depositAmount: '700000',
+            },
+          },
+        },
+      ],
+    };
+    const tx = {
+      tenantLeaseOnboarding: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      lease: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'lease-unit-1',
+          status: LeaseStatus.ACTIVE,
+          tenancy: {
+            id: 'tenancy-unit-1',
+            unitId: 'unit-101',
+            tenant: {
+              id: 'tenant-1',
+              userId: null,
+              email: 'bob@example.test',
+              legalName: 'Bob Tenant',
+            },
+            property: {
+              organisationId: 'organisation-1',
+              organisation: { ownerUserId: 'owner-1' },
+              assignments: [],
+            },
+          },
+          tenantLeaseOnboarding: { managerUserId: 'manager-1' },
+        }),
+      },
+      inspection: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        createMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi.fn().mockResolvedValue({ id: 'inspection-1' }),
+      },
+      tenancy: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tenancy-unit-1',
+          unitId: 'unit-101',
+          moveInDate: today,
+          moveOutDate: null,
+        }),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      unit: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
+      notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
+    };
+    const { service, email, notifications } = serviceWith(tx, {
+      tenantLeaseOnboarding: {
+        findUnique: vi.fn().mockResolvedValue(onboarding),
+      },
+    });
+
+    const result = await service.respond('a-secret-token', {
+      response: TenantLeaseReviewAction.ACCEPTED,
+      signatureName: 'Bob Tenant',
+      signatureConsent: true,
+    });
+
+    expect(result).toMatchObject({
+      leaseId: 'lease-unit-1',
+      status: LeaseStatus.ACTIVE,
+      response: TenantLeaseReviewAction.ACCEPTED,
+    });
+    expect(tx.unit.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: 'unit-101',
+        status: { not: UnitStatus.ARCHIVED },
+      },
+      data: expect.objectContaining({
+        status: UnitStatus.OCCUPIED,
+        rentAmount: new Prisma.Decimal('350000'),
+        depositAmount: new Prisma.Decimal('700000'),
+      }),
+    });
+    expect(email.send).toHaveBeenCalledWith(
+      'manager@example.test',
+      expect.stringContaining('Lease accepted: Bob Tenant for Hilltop Plaza'),
+      expect.any(String),
+    );
+    expect(email.send).toHaveBeenCalledWith(
+      'bob@example.test',
+      expect.stringContaining('Lease confirmed: Hilltop Plaza'),
+      expect.any(String),
+    );
+    expect(tx.inspection.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: [expect.objectContaining({
+          leaseId: 'lease-unit-1',
+          type: 'MOVE_IN',
+          status: 'PENDING',
+          lifecycleKey: 'lease:lease-unit-1:MOVE_IN',
+        })],
+        skipDuplicates: true,
+      }),
+    );
+    expect(notifications.createInApp).toHaveBeenCalledOnce();
+    expect(notifications.sendDirectEmail).toHaveBeenCalledOnce();
   });
 });

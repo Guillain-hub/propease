@@ -6,7 +6,12 @@ import nodemailer from 'nodemailer';
 export class EmailService {
   constructor(private readonly config: ConfigService) {}
 
-  async send(to: string, subject: string, text: string): Promise<void> {
+  async send(
+    to: string,
+    subject: string,
+    text: string,
+    html?: string,
+  ): Promise<void> {
     const host = this.config.get<string>('SMTP_HOST')?.trim();
     const portValue = this.config.get<string>('SMTP_PORT')?.trim() || '587';
     const port = Number(portValue);
@@ -32,10 +37,19 @@ export class EmailService {
       secure,
       requireTLS: !secure,
       auth: { user: username, pass: password },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
     });
 
     try {
-      await transporter.sendMail({ from: sender, to, subject, text });
+      await transporter.sendMail({
+        from: sender,
+        to,
+        subject,
+        text,
+        ...(html ? { html } : {}),
+      });
     } finally {
       transporter.close();
     }

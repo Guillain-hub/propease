@@ -9,5 +9,6 @@ import { ObjectStorageService } from './object-storage.service.js';
   imports: [AuthModule, OrganisationsModule, LandlordSubscriptionModule],
   controllers: [FilesController],
   providers: [ObjectStorageService],
+  exports: [ObjectStorageService],
 })
 export class FilesModule {}

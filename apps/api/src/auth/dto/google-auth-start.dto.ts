@@ -11,8 +11,8 @@ import {
 } from 'class-validator';
 
 export class GoogleAuthStartDto {
-  @IsEnum(['login', 'register'])
-  flow!: 'login' | 'register';
+  @IsEnum(['login', 'register', 'tenant'])
+  flow!: 'login' | 'register' | 'tenant';
 
   @IsOptional()
   @IsString()

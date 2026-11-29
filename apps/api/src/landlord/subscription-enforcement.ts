@@ -1,0 +1,1 @@
+export const SUBSCRIPTION_ENFORCEMENT_ENABLED = false;

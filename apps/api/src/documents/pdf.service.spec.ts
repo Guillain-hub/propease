@@ -9,4 +9,16 @@ describe('PdfService', () => {
     expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
     expect(pdf.length).toBeGreaterThan(500);
   });
+
+  it('uses Times fonts when requested', async () => {
+    const pdf = await new PdfService().renderDocument(
+      'Lease agreement',
+      [{ heading: 'Terms', body: 'Review the agreement terms.' }],
+      { fontFamily: 'Times', titleFontSize: 24, headingFontSize: 14, bodyFontSize: 12 },
+    );
+
+    const contents = pdf.toString('latin1');
+    expect(contents).toContain('/BaseFont /Times-Roman');
+    expect(contents).toContain('/BaseFont /Times-Bold');
+  });
 });

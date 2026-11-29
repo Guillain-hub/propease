@@ -1,11 +1,24 @@
 import { Processor, WorkerHost, OnWorkerEvent } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
-import { LeaseStatus, Prisma, TenancyStatus, UnitStatus } from '@prisma/client';
+import {
+  DepositStatus,
+  InspectionStatus,
+  InspectionType,
+  LeaseStatus,
+  Prisma,
+  TenancyStatus,
+  UnitStatus,
+} from '@prisma/client';
 import type { Job } from 'bullmq';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { rentChargesQueue } from './rent-charges.constants.js';
 import { applyUnallocatedPaymentCredits } from './rent-credits.js';
+import { ensureLeaseInspection } from '../landlord/inspection-lifecycle.js';
+import {
+  notifyLeaseInspectionCreated,
+  sendInspectionNotice,
+} from '../landlord/inspection-notifications.js';
 
 export function getRentChargePeriod(date: Date): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -38,6 +51,8 @@ export class RentChargesProcessor extends WorkerHost {
     if (job.name === 'daily-rent-follow-up') {
       const now = new Date();
       await this.activateAcceptedLeases(now);
+      await this.ensureUpcomingMoveOutInspections(now);
+      await this.notifyOverdueInspections(now);
       await this.activateUpcomingTenancies(now);
       await this.updateOverdueCharges();
       await this.enqueueUpcomingRentReminders(new Date());
@@ -76,7 +91,7 @@ export class RentChargesProcessor extends WorkerHost {
       },
       select: {
         tenancyId: true,
-        dueDay: true,
+        startDate: true,
         rentAmount: true,
         tenancy: {
           select: {
@@ -93,7 +108,7 @@ export class RentChargesProcessor extends WorkerHost {
             data: {
               tenancyId: lease.tenancyId,
               period,
-              dueDate: getRentDueDate(now, lease.dueDay),
+              dueDate: getRentDueDate(now, lease.startDate.getUTCDate()),
               amount: lease.rentAmount,
               balance: lease.rentAmount,
             },
@@ -156,6 +171,7 @@ export class RentChargesProcessor extends WorkerHost {
       },
       select: {
         id: true,
+        amendsLeaseId: true,
         tenancy: {
           select: {
             id: true,
@@ -164,11 +180,50 @@ export class RentChargesProcessor extends WorkerHost {
             property: { select: { organisationId: true } },
           },
         },
+        tenantLeaseOnboarding: {
+          select: {
+            snapshots: {
+              orderBy: { version: 'desc' },
+              take: 1,
+              select: { agreement: true },
+            },
+          },
+        },
       },
     });
 
     for (const lease of leases) {
-      await this.prisma.$transaction(async (transaction) => {
+      const lifecycleInspection = await this.prisma.$transaction(async (transaction) => {
+        const amendedLease = lease.amendsLeaseId
+          ? await transaction.lease.findFirst({
+              where: {
+                id: lease.amendsLeaseId,
+                tenancyId: lease.tenancy.id,
+                status: {
+                  in: [
+                    LeaseStatus.ACTIVE,
+                    LeaseStatus.TENANT_ACCEPTED,
+                    LeaseStatus.EXPIRED,
+                  ],
+                },
+              },
+              select: { id: true },
+            })
+          : null;
+        if (lease.amendsLeaseId && !amendedLease) {
+          await transaction.lease.updateMany({
+            where: {
+              id: lease.id,
+              status: LeaseStatus.TENANT_ACCEPTED,
+            },
+            data: {
+              status: LeaseStatus.TERMINATED,
+              terminatedAt: now,
+              terminationReason: 'The lease this amendment refers to is no longer current',
+            },
+          });
+          return null;
+        }
         const activated = await transaction.lease.updateMany({
           where: {
             id: lease.id,
@@ -178,7 +233,75 @@ export class RentChargesProcessor extends WorkerHost {
           },
           data: { status: LeaseStatus.ACTIVE },
         });
-        if (activated.count !== 1) return;
+        if (activated.count !== 1) return null;
+
+        if (amendedLease) {
+          const superseded = await transaction.lease.updateMany({
+            where: {
+              id: amendedLease.id,
+              status: {
+                in: [
+                  LeaseStatus.ACTIVE,
+                  LeaseStatus.TENANT_ACCEPTED,
+                  LeaseStatus.EXPIRED,
+                ],
+              },
+            },
+            data: {
+              status: LeaseStatus.TERMINATED,
+              terminatedAt: now,
+              terminationReason: `Superseded by approved lease amendment ${lease.id}`,
+            },
+          });
+          if (superseded.count !== 1) {
+            throw new Error('The lease being amended changed during activation');
+          }
+
+          const agreement =
+            lease.tenantLeaseOnboarding?.snapshots[0]?.agreement;
+          if (
+            !agreement ||
+            typeof agreement !== 'object' ||
+            Array.isArray(agreement)
+          ) {
+            throw new Error('The approved lease amendment has no valid agreement');
+          }
+          const leaseTerms = agreement.lease;
+          if (
+            !leaseTerms ||
+            typeof leaseTerms !== 'object' ||
+            Array.isArray(leaseTerms)
+          ) {
+            throw new Error('The approved lease amendment has no valid lease terms');
+          }
+          const depositAmount = leaseTerms.depositAmount;
+          if (
+            typeof depositAmount !== 'string' &&
+            typeof depositAmount !== 'number'
+          ) {
+            throw new Error('The approved lease amendment has no valid deposit amount');
+          }
+          const deposit = await transaction.deposit.findUnique({
+            where: { tenancyId: lease.tenancy.id },
+            select: { id: true },
+          });
+          if (deposit) {
+            await transaction.deposit.update({
+              where: { tenancyId: lease.tenancy.id },
+              data: { requiredAmount: new Prisma.Decimal(String(depositAmount)) },
+            });
+          } else {
+            await transaction.deposit.create({
+              data: {
+                tenancyId: lease.tenancy.id,
+                requiredAmount: new Prisma.Decimal(String(depositAmount)),
+                receivedAmount: new Prisma.Decimal(0),
+                heldBalance: new Prisma.Decimal(0),
+                status: DepositStatus.NOT_RECEIVED,
+              },
+            });
+          }
+        }
 
         if (lease.tenancy.moveInDate <= today) {
           const tenancy = await transaction.tenancy.updateMany({
@@ -208,6 +331,130 @@ export class RentChargesProcessor extends WorkerHost {
             entityId: lease.id,
           },
         });
+        return amendedLease
+          ? null
+          : ensureLeaseInspection(
+              transaction,
+              lease.id,
+              InspectionType.MOVE_IN,
+            );
+      });
+      if (lifecycleInspection) {
+        await notifyLeaseInspectionCreated(
+          this.notifications,
+          lifecycleInspection,
+        );
+      }
+    }
+  }
+
+  private async ensureUpcomingMoveOutInspections(now: Date): Promise<void> {
+    const today = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const cutoff = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const recentTermination = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const leases = await this.prisma.lease.findMany({
+      where: {
+        status: { in: [LeaseStatus.ACTIVE, LeaseStatus.TERMINATED, LeaseStatus.EXPIRED] },
+        tenancy: { unitId: { not: null } },
+        AND: [
+          {
+            OR: [
+              { terminationReason: null },
+              {
+                terminationReason: {
+                  not: {
+                    startsWith: 'Superseded by approved lease amendment',
+                  },
+                },
+              },
+            ],
+          },
+          {
+            OR: [
+              { status: LeaseStatus.ACTIVE, endDate: { lte: cutoff } },
+              {
+                status: { in: [LeaseStatus.TERMINATED, LeaseStatus.EXPIRED] },
+                terminatedAt: { gte: recentTermination },
+              },
+            ],
+          },
+        ],
+      },
+      select: { id: true },
+    });
+
+    for (const lease of leases) {
+      const lifecycleInspection = await this.prisma.$transaction((transaction) =>
+        ensureLeaseInspection(
+          transaction,
+          lease.id,
+          InspectionType.MOVE_OUT,
+        ),
+      );
+      if (lifecycleInspection) {
+        await notifyLeaseInspectionCreated(
+          this.notifications,
+          lifecycleInspection,
+        );
+      }
+    }
+  }
+
+  private async notifyOverdueInspections(now: Date): Promise<void> {
+    const inspections = await this.prisma.inspection.findMany({
+      where: {
+        status: { in: [InspectionStatus.SCHEDULED, InspectionStatus.IN_PROGRESS] },
+        scheduledAt: { lt: now },
+      },
+      select: {
+        id: true,
+        type: true,
+        scheduledAt: true,
+        inspectorId: true,
+        unit: {
+          select: {
+            unitNumber: true,
+            property: {
+              select: {
+                name: true,
+                organisationId: true,
+                organisation: { select: { ownerUserId: true } },
+                assignments: {
+                  orderBy: { assignedAt: 'desc' },
+                  take: 1,
+                  select: { userId: true },
+                },
+              },
+            },
+          },
+        },
+        tenancy: {
+          select: { tenant: { select: { legalName: true } } },
+        },
+      },
+    });
+
+    for (const inspection of inspections) {
+      const managerUserId =
+        inspection.inspectorId ??
+        inspection.unit.property.assignments[0]?.userId ??
+        inspection.unit.property.organisation.ownerUserId;
+      if (!managerUserId) {
+        throw new Error(`Overdue inspection ${inspection.id} has no assigned manager`);
+      }
+      await sendInspectionNotice(this.notifications, {
+        organisationId: inspection.unit.property.organisationId,
+        inspectionId: inspection.id,
+        recipient: { userId: managerUserId, email: null },
+        role: 'manager',
+        template: 'inspection_overdue',
+        title: 'Inspection overdue',
+        message: `The ${inspection.type.replaceAll('_', ' ').toLowerCase()} inspection for ${inspection.tenancy?.tenant.legalName ?? 'the tenant'} at ${inspection.unit.property.name} / ${inspection.unit.unitNumber} is overdue.`,
+        actionLabel: 'View inspection',
+        actionUrl: `/dashboard?section=Inspections&inspection=${inspection.id}`,
+        deduplicationKey: `inspection:${inspection.id}:overdue`,
       });
     }
   }

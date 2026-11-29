@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -14,7 +15,10 @@ import {
   DepositTransactionType,
   DeliveryStatus,
   InvoiceStatus,
+  InspectionStatus,
+  InspectionType,
   LeaseStatus,
+  MaintenanceMediaStage,
   MaintenanceStatus,
   MembershipRole,
   MembershipStatus,
@@ -29,6 +33,16 @@ import {
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
+import {
+  createTenantPaymentReportEmail,
+  TenantPaymentReportEmailInput,
+} from '../email/tenant-payment-report-email.js';
+import {
+  createTenantMaintenanceUpdateEmail,
+  TenantMaintenanceUpdateEmailInput,
+} from '../email/tenant-maintenance-update-email.js';
+import { TenantMaintenanceService } from './tenant-maintenance.service.js';
 import { applyUnallocatedPaymentCredits } from '../rent-charges/rent-credits.js';
 import {
   AssignTenantInput,
@@ -39,6 +53,11 @@ import {
   FileEvidenceInput,
   InspectionMediaInput,
   InspectionInput,
+  InspectionItemInput,
+  InspectionScheduleInput,
+  InspectionReportInput,
+  InspectionReviewInput,
+  CreateInspectionMaintenanceInput,
   LeaseDocumentInput,
   LeaseInput,
   LeaseStatusInput,
@@ -48,6 +67,7 @@ import {
   NoticeInput,
   OrganisationSettingsInput,
   PaymentInput,
+  PaymentReconciliationInput,
   PropertyOwnerInput,
   PropertyOwnerUpdateInput,
   PropertyInput,
@@ -63,8 +83,15 @@ import {
   UnitUpdateInput,
   UtilityInput,
 } from './dto/landlord.dto.js';
+import { TenantPaymentReportReviewInput } from './dto/tenant-portal.dto.js';
 import { assertWholeFrancsIfRwf } from './financial-amount.js';
+import { SUBSCRIPTION_ENFORCEMENT_ENABLED } from './subscription-enforcement.js';
 import { ensureTrialSubscription } from './trial-subscription.js';
+import { ensureLeaseInspection } from './inspection-lifecycle.js';
+import {
+  notifyLeaseInspectionCreated,
+  sendInspectionNotice,
+} from './inspection-notifications.js';
 
 const managers = new Set<MembershipRole>([
   MembershipRole.OWNER,
@@ -153,10 +180,27 @@ function dateOnly(value: string): Date {
   return new Date(`${value.slice(0, 10)}T00:00:00.000Z`);
 }
 
-function amount(value: string, label = 'Amount'): Prisma.Decimal {
+function rentPeriodBounds(period: string): { start: Date; end: Date } {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
+    throw new BadRequestException('Select a valid rent month');
+  }
+  const [year, month] = period.split('-').map(Number);
+  return {
+    start: new Date(Date.UTC(year, month - 1, 1)),
+    end: new Date(Date.UTC(year, month, 0)),
+  };
+}
+
+function rentDueDate(period: string, dueDay: number): Date {
+  const [year, month] = period.split('-').map(Number);
+  const finalDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1, Math.min(dueDay, finalDay)));
+}
+
+function amount(value: string, label = 'Amount', allowZero = false): Prisma.Decimal {
   const parsed = new Prisma.Decimal(value);
-  if (!parsed.isFinite() || parsed.lte(0)) {
-    throw new BadRequestException(`${label} must be greater than zero`);
+  if (!parsed.isFinite() || (allowZero ? parsed.lt(0) : parsed.lte(0))) {
+    throw new BadRequestException(`${label} must be ${allowZero ? 'zero or greater' : 'greater than zero'}`);
   }
   return parsed;
 }
@@ -198,7 +242,207 @@ export class LandlordService {
     private readonly prisma: PrismaService,
     private readonly email: EmailService,
     private readonly config: ConfigService,
+    @Optional() private readonly tenantMaintenance?: TenantMaintenanceService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
+
+  private inspectionNotifications(): NotificationsService {
+    if (!this.notifications) {
+      throw new ServiceUnavailableException(
+        'Inspection notifications are unavailable',
+      );
+    }
+    return this.notifications;
+  }
+
+  private async inspectionNotificationContext(
+    organisationId: string,
+    inspectionId: string,
+  ) {
+    const inspection = await this.prisma.inspection.findFirst({
+      where: { id: inspectionId, unit: { property: { organisationId } } },
+      include: {
+        unit: {
+          select: {
+            unitNumber: true,
+            property: {
+              select: {
+                name: true,
+                organisationId: true,
+                organisation: { select: { ownerUserId: true } },
+                assignments: {
+                  orderBy: { assignedAt: 'desc' },
+                  take: 1,
+                  select: { userId: true },
+                },
+              },
+            },
+          },
+        },
+        tenancy: {
+          select: {
+            tenant: {
+              select: { id: true, userId: true, email: true, legalName: true },
+            },
+          },
+        },
+      },
+    });
+    if (!inspection) throw new NotFoundException('Inspection was not found in this organisation');
+    return {
+      ...inspection,
+      managerUserId:
+        inspection.inspectorId ??
+        inspection.unit.property.assignments[0]?.userId ??
+        inspection.unit.property.organisation.ownerUserId,
+    };
+  }
+
+  private async notifyTenantOfInspection(
+    organisationId: string,
+    inspectionId: string,
+    event: 'scheduled' | 'report-submitted' | 'reviewed',
+  ): Promise<void> {
+    const inspection = await this.inspectionNotificationContext(
+      organisationId,
+      inspectionId,
+    );
+    const tenant = inspection.tenancy?.tenant;
+    if (!tenant) return;
+    const scheduledAt = inspection.scheduledAt?.toISOString();
+    const isScheduled = event === 'scheduled';
+    const isReviewed = event === 'reviewed';
+    const message = (isScheduled
+      ? `Your ${inspection.type.replaceAll('_', ' ').toLowerCase()} inspection for ${inspection.unit.property.name} / ${inspection.unit.unitNumber} is scheduled for ${scheduledAt ?? 'a date to be confirmed'}.`
+      : isReviewed
+        ? `Your property manager reviewed the ${inspection.type.replaceAll('_', ' ').toLowerCase()} inspection report for ${inspection.unit.property.name} / ${inspection.unit.unitNumber}.`
+        : `Your property manager submitted the ${inspection.type.replaceAll('_', ' ').toLowerCase()} inspection report for ${inspection.unit.property.name} / ${inspection.unit.unitNumber}. Review the findings in your tenant portal.`) +
+      (event !== 'reviewed' && inspection.tenantNote?.trim()
+        ? `\n\nNote from your property manager: ${inspection.tenantNote.trim()}`
+        : '');
+    await sendInspectionNotice(
+      this.inspectionNotifications(),
+      {
+        organisationId,
+        inspectionId,
+        recipient: { userId: tenant.userId, email: tenant.email },
+        role: 'tenant',
+        template: isScheduled
+          ? 'inspection_scheduled'
+          : isReviewed
+            ? 'inspection_report_reviewed'
+            : 'inspection_report_submitted',
+        title: isScheduled
+          ? 'Inspection scheduled'
+          : isReviewed
+            ? 'Inspection report reviewed'
+            : 'Inspection report submitted',
+        message,
+        actionLabel: isScheduled ? 'View inspection' : 'Review report',
+        actionUrl: `/tenant-portal?inspection=${inspectionId}`,
+        deduplicationKey: isScheduled
+          ? `inspection:${inspectionId}:scheduled:${scheduledAt ?? 'unknown'}`
+          : `inspection:${inspectionId}:${event}`,
+      },
+    );
+  }
+
+  private async notifyManagerOfInspection(
+    organisationId: string,
+    inspectionId: string,
+  ): Promise<void> {
+    const inspection = await this.inspectionNotificationContext(
+      organisationId,
+      inspectionId,
+    );
+    const tenantName = inspection.tenancy?.tenant.legalName ?? 'the tenant';
+    await sendInspectionNotice(this.inspectionNotifications(), {
+      organisationId,
+      inspectionId,
+      recipient: { userId: inspection.managerUserId, email: null },
+      role: 'manager',
+      template: 'inspection_assigned',
+      title: 'New inspection assigned',
+      message: `A ${inspection.type.replaceAll('_', ' ').toLowerCase()} inspection for ${tenantName} at ${inspection.unit.property.name} / ${inspection.unit.unitNumber} is assigned to you.`,
+      actionLabel: 'View inspection',
+      actionUrl: `/dashboard?section=Inspections&inspection=${inspectionId}`,
+      deduplicationKey: `inspection:${inspectionId}:created`,
+    });
+  }
+
+  private async notifyTenantPaymentReport(
+    reportId: string,
+    tenantEmail: string | null | undefined,
+    input: Omit<TenantPaymentReportEmailInput, 'tenantPortalUrl'>,
+  ): Promise<boolean> {
+    const recipient = tenantEmail?.trim();
+    if (!recipient) {
+      this.logger.warn(
+        `Payment report ${reportId} was updated, but its tenant has no email address`,
+      );
+      return false;
+    }
+
+    try {
+      const base =
+        this.config.get<string>('WEB_APP_URL')?.trim() ||
+        this.config.getOrThrow<string>('APP_ORIGINS').split(',')[0].trim();
+      const tenantPortalUrl = new URL('/tenant-portal', base).toString();
+      const message = createTenantPaymentReportEmail({
+        ...input,
+        tenantPortalUrl,
+      });
+      await this.email.send(
+        recipient,
+        message.subject,
+        message.text,
+        message.html,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Payment report ${reportId} was updated, but its tenant email could not be sent: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
+
+  private async notifyTenantMaintenanceUpdate(
+    requestId: string,
+    tenantEmail: string | null | undefined,
+    input: Omit<TenantMaintenanceUpdateEmailInput, 'tenantPortalUrl'>,
+  ): Promise<boolean> {
+    const recipient = tenantEmail?.trim();
+    if (!recipient) {
+      this.logger.warn(
+        `Maintenance request ${requestId} was updated, but its tenant has no email address`,
+      );
+      return false;
+    }
+
+    try {
+      const base =
+        this.config.get<string>('WEB_APP_URL')?.trim() ||
+        this.config.getOrThrow<string>('APP_ORIGINS').split(',')[0].trim();
+      const tenantPortalUrl = new URL('/tenant-portal', base).toString();
+      const message = createTenantMaintenanceUpdateEmail({
+        ...input,
+        tenantPortalUrl,
+      });
+      await this.email.send(
+        recipient,
+        message.subject,
+        message.text,
+        message.html,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Maintenance request ${requestId} was updated, but its tenant email could not be sent: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
 
   private syncTenancyStatuses(
     organisationId: string,
@@ -613,8 +857,8 @@ export class LandlordService {
     input: PropertyInput,
   ) {
     assertCanManage(role);
-    if (role === MembershipRole.MANAGER) {
-      throw new ForbiddenException('Property managers can manage only their assigned properties');
+    if (role === MembershipRole.MANAGER && input.propertyOwnerId) {
+      throw new ForbiddenException('Only owners and administrators can assign property ownership');
     }
     if (
       input.type === PropertyType.HOUSE &&
@@ -669,31 +913,38 @@ export class LandlordService {
           status: input.status ?? PropertyStatus.ACTIVE,
         },
       });
+      if (role === MembershipRole.MANAGER) {
+        await transaction.propertyAssignment.create({
+          data: { propertyId: created.id, userId },
+        });
+      }
       await addAudit(transaction, organisationId, userId, 'property.created', 'property', created.id);
       const units: Prisma.UnitGetPayload<object>[] = [];
       if (input.units?.length) {
-        await ensureTrialSubscription(transaction, organisationId);
-        const subscription = await transaction.subscription.findUniqueOrThrow({
-          where: { organisationId },
-          include: { plan: { select: { unitLimit: true } } },
-        });
-        const activeUnitCount = await transaction.unit.count({
-          where: {
-            property: { organisationId },
-            status: { not: UnitStatus.ARCHIVED },
-          },
-        });
-        const requestedUnitCount = input.units.length;
-        if (subscription.status === SubscriptionStatus.EXPIRED) {
-          throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
-        }
-        if (
-          subscription.plan.unitLimit !== null &&
-          activeUnitCount + requestedUnitCount > subscription.plan.unitLimit
-        ) {
-          throw new ForbiddenException(
-            `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
-          );
+        if (SUBSCRIPTION_ENFORCEMENT_ENABLED) {
+          await ensureTrialSubscription(transaction, organisationId);
+          const subscription = await transaction.subscription.findUniqueOrThrow({
+            where: { organisationId },
+            include: { plan: { select: { unitLimit: true } } },
+          });
+          const activeUnitCount = await transaction.unit.count({
+            where: {
+              property: { organisationId },
+              status: { not: UnitStatus.ARCHIVED },
+            },
+          });
+          const requestedUnitCount = input.units.length;
+          if (subscription.status === SubscriptionStatus.EXPIRED) {
+            throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
+          }
+          if (
+            subscription.plan.unitLimit !== null &&
+            activeUnitCount + requestedUnitCount > subscription.plan.unitLimit
+          ) {
+            throw new ForbiddenException(
+              `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
+            );
+          }
         }
 
         for (const unitInput of input.units) {
@@ -846,27 +1097,29 @@ export class LandlordService {
           organisationId,
           [input.rentAmount, input.depositAmount],
         );
-        await ensureTrialSubscription(transaction, organisationId);
-        const subscription = await transaction.subscription.findUniqueOrThrow({
-          where: { organisationId },
-          include: { plan: { select: { unitLimit: true } } },
-        });
-        const activeUnitCount = await transaction.unit.count({
-          where: {
-            property: { organisationId },
-            status: { not: UnitStatus.ARCHIVED },
-          },
-        });
-        if (subscription.status === SubscriptionStatus.EXPIRED) {
-          throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
-        }
-        if (
-          subscription.plan.unitLimit !== null &&
-          activeUnitCount >= subscription.plan.unitLimit
-        ) {
-          throw new ForbiddenException(
-            `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
-          );
+        if (SUBSCRIPTION_ENFORCEMENT_ENABLED) {
+          await ensureTrialSubscription(transaction, organisationId);
+          const subscription = await transaction.subscription.findUniqueOrThrow({
+            where: { organisationId },
+            include: { plan: { select: { unitLimit: true } } },
+          });
+          const activeUnitCount = await transaction.unit.count({
+            where: {
+              property: { organisationId },
+              status: { not: UnitStatus.ARCHIVED },
+            },
+          });
+          if (subscription.status === SubscriptionStatus.EXPIRED) {
+            throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
+          }
+          if (
+            subscription.plan.unitLimit !== null &&
+            activeUnitCount >= subscription.plan.unitLimit
+          ) {
+            throw new ForbiddenException(
+              `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
+            );
+          }
         }
 
         const created = await transaction.unit.create({
@@ -922,27 +1175,29 @@ export class LandlordService {
           organisationId,
           input.units.flatMap((unit) => [unit.rentAmount, unit.depositAmount]),
         );
-        await ensureTrialSubscription(transaction, organisationId);
-        const subscription = await transaction.subscription.findUniqueOrThrow({
-          where: { organisationId },
-          include: { plan: { select: { unitLimit: true } } },
-        });
-        const activeUnitCount = await transaction.unit.count({
-          where: {
-            property: { organisationId },
-            status: { not: UnitStatus.ARCHIVED },
-          },
-        });
-        if (subscription.status === SubscriptionStatus.EXPIRED) {
-          throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
-        }
-        if (
-          subscription.plan.unitLimit !== null &&
-          activeUnitCount + input.units.length > subscription.plan.unitLimit
-        ) {
-          throw new ForbiddenException(
-            `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
-          );
+        if (SUBSCRIPTION_ENFORCEMENT_ENABLED) {
+          await ensureTrialSubscription(transaction, organisationId);
+          const subscription = await transaction.subscription.findUniqueOrThrow({
+            where: { organisationId },
+            include: { plan: { select: { unitLimit: true } } },
+          });
+          const activeUnitCount = await transaction.unit.count({
+            where: {
+              property: { organisationId },
+              status: { not: UnitStatus.ARCHIVED },
+            },
+          });
+          if (subscription.status === SubscriptionStatus.EXPIRED) {
+            throw new ForbiddenException('Your trial has expired. Select a plan to add more units.');
+          }
+          if (
+            subscription.plan.unitLimit !== null &&
+            activeUnitCount + input.units.length > subscription.plan.unitLimit
+          ) {
+            throw new ForbiddenException(
+              `Your current plan allows up to ${subscription.plan.unitLimit} active units`,
+            );
+          }
         }
 
         const createdUnits = [];
@@ -1071,7 +1326,7 @@ export class LandlordService {
           startDate: moveInDate,
           endDate: leaseExpiryDate,
           rentAmount,
-          dueDay: input.dueDay,
+          dueDay: moveInDate.getUTCDate(),
           status: LeaseStatus.ACTIVE,
           signedAt,
         },
@@ -1182,7 +1437,12 @@ export class LandlordService {
           select: { id: true, status: true },
         });
         if (!existing) throw new NotFoundException('Unit was not found in this organisation');
-        if (existing.status === UnitStatus.ARCHIVED && input.status && input.status !== UnitStatus.ARCHIVED) {
+        if (
+          SUBSCRIPTION_ENFORCEMENT_ENABLED &&
+          existing.status === UnitStatus.ARCHIVED &&
+          input.status &&
+          input.status !== UnitStatus.ARCHIVED
+        ) {
           await ensureTrialSubscription(transaction, organisationId);
           const subscription = await transaction.subscription.findUniqueOrThrow({
             where: { organisationId },
@@ -1323,6 +1583,7 @@ export class LandlordService {
           organisationId: role !== MembershipRole.ACCOUNTANT,
           userId: role !== MembershipRole.ACCOUNTANT,
           legalName: true,
+          profilePhotoFileId: role !== MembershipRole.ACCOUNTANT,
           phone: role !== MembershipRole.ACCOUNTANT,
           email: role !== MembershipRole.ACCOUNTANT,
           emergencyContactName: role !== MembershipRole.ACCOUNTANT,
@@ -1501,6 +1762,7 @@ export class LandlordService {
             select: {
               id: true,
               legalName: true,
+              profilePhotoFileId: true,
               email: role !== MembershipRole.ACCOUNTANT,
               phone: role !== MembershipRole.ACCOUNTANT,
             },
@@ -1590,7 +1852,9 @@ export class LandlordService {
       await addAudit(transaction, organisationId, userId, 'tenancy.created', 'tenancy', created.id);
       return created;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    return { tenancy };
+    const maintenanceAccessSent =
+      await this.tenantMaintenance?.issueAccessForTenancy(tenancy.id) ?? false;
+    return { tenancy, maintenanceAccessSent };
   }
 
   async moveOut(
@@ -1663,6 +1927,28 @@ export class LandlordService {
     return { tenancy };
   }
 
+  async sendTenantMaintenanceAccess(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    tenancyId: string,
+  ) {
+    assertCanManage(role);
+    if (!this.tenantMaintenance) {
+      throw new ServiceUnavailableException('Tenant maintenance access is unavailable');
+    }
+    const tenancy = await this.prisma.tenancy.findFirst({
+      where: {
+        id: tenancyId,
+        property: propertyScopeWhere(organisationId, role, userId),
+      },
+      select: { id: true },
+    });
+    if (!tenancy) throw new NotFoundException('Tenancy was not found in this organisation');
+    const sent = await this.tenantMaintenance.issueAccessForTenancy(tenancy.id);
+    return { sent };
+  }
+
   async listLeases(
     organisationId: string,
     role?: MembershipRole,
@@ -1679,6 +1965,7 @@ export class LandlordService {
           tenancy: {
             select: {
               id: true,
+              deposit: { select: { requiredAmount: true } },
               tenant: {
                 select: {
                   id: true,
@@ -1708,19 +1995,19 @@ export class LandlordService {
                 orderBy: { version: 'desc' },
               },
             },
-            terminationRequests: {
-              select: {
-                id: true,
-                terminationDate: true,
-                reason: true,
-                expiresAt: true,
-                respondedAt: true,
-                accepted: true,
-                createdAt: true,
-              },
-              orderBy: { createdAt: 'desc' },
-              take: 1,
+          },
+          terminationRequests: {
+            select: {
+              id: true,
+              terminationDate: true,
+              reason: true,
+              expiresAt: true,
+              respondedAt: true,
+              accepted: true,
+              createdAt: true,
             },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
           },
         },
         orderBy: { endDate: 'asc' },
@@ -1751,7 +2038,7 @@ export class LandlordService {
     if (input.status === LeaseStatus.ACTIVE && !input.signedAt) {
       throw new BadRequestException('A signed date is required before activating a lease');
     }
-    const lease = await this.prisma.$transaction(async (transaction) => {
+    const result = await this.prisma.$transaction(async (transaction) => {
       await assertWholeFrancsIfRwf(transaction, organisationId, [input.rentAmount]);
       const tenancy = await transaction.tenancy.findFirst({
         where: { id: input.tenancyId, property: { organisationId } },
@@ -1778,16 +2065,31 @@ export class LandlordService {
           startDate,
           endDate,
           rentAmount: amount(input.rentAmount, 'Rent'),
-          dueDay: input.dueDay,
+          dueDay: input.status === LeaseStatus.ACTIVE
+            ? startDate.getUTCDate()
+            : input.dueDay,
           status: input.status ?? LeaseStatus.DRAFT,
           signedAt: input.signedAt ? new Date(input.signedAt) : null,
           terms: input.terms as Prisma.InputJsonValue | undefined,
         },
       });
       await addAudit(transaction, organisationId, userId, 'lease.created', 'lease', created.id);
-      return created;
+      const moveInInspection = created.status === LeaseStatus.ACTIVE
+        ? await ensureLeaseInspection(
+            transaction,
+            created.id,
+            InspectionType.MOVE_IN,
+          )
+        : null;
+      return { lease: created, moveInInspection };
     });
-    return { lease };
+    if (result.moveInInspection) {
+      await notifyLeaseInspectionCreated(
+        this.inspectionNotifications(),
+        result.moveInInspection,
+      );
+    }
+    return { lease: result.lease };
   }
 
   async updateLeaseStatus(
@@ -1803,7 +2105,7 @@ export class LandlordService {
         'Leases must be terminated through the tenant confirmation workflow',
       );
     }
-    const lease = await this.prisma.$transaction(async (transaction) => {
+    const result = await this.prisma.$transaction(async (transaction) => {
       const existing = await transaction.lease.findFirst({
         where: { id: leaseId, tenancy: { property: { organisationId } } },
       });
@@ -1852,6 +2154,9 @@ export class LandlordService {
         data: {
           status: input.status,
           signedAt,
+          dueDay: input.status === LeaseStatus.ACTIVE
+            ? existing.startDate.getUTCDate()
+            : undefined,
           terminatedAt: input.status === LeaseStatus.TERMINATED ? new Date() : undefined,
           terminationReason: input.terminationReason?.trim(),
         },
@@ -1859,9 +2164,30 @@ export class LandlordService {
       await addAudit(transaction, organisationId, userId, 'lease.status_changed', 'lease', leaseId, {
         status: input.status,
       });
-      return updated;
+      const lifecycleInspection =
+        input.status === LeaseStatus.ACTIVE
+          ? await ensureLeaseInspection(
+              transaction,
+              leaseId,
+              InspectionType.MOVE_IN,
+            )
+          : input.status === LeaseStatus.TERMINATED ||
+              input.status === LeaseStatus.EXPIRED
+            ? await ensureLeaseInspection(
+                transaction,
+                leaseId,
+                InspectionType.MOVE_OUT,
+              )
+            : null;
+      return { lease: updated, lifecycleInspection };
     });
-    return { lease };
+    if (result.lifecycleInspection) {
+      await notifyLeaseInspectionCreated(
+        this.inspectionNotifications(),
+        result.lifecycleInspection,
+      );
+    }
+    return { lease: result.lease };
   }
 
   async attachLeaseDocument(
@@ -1914,22 +2240,73 @@ export class LandlordService {
     role?: MembershipRole,
     userId?: string,
   ) {
-    return {
-      inspections: await this.prisma.inspection.findMany({
+    const [inspections, notifications] = await Promise.all([
+      this.prisma.inspection.findMany({
         where: { unit: { property: propertyScopeWhere(organisationId, role, userId) } },
         include: {
-          unit: { select: { id: true, unitNumber: true, property: { select: { name: true } } } },
+          unit: {
+            select: {
+              id: true,
+              unitNumber: true,
+              property: { select: { id: true, name: true, address: true } },
+            },
+          },
           tenancy: {
             select: {
               id: true,
               tenant: { select: { legalName: true } },
             },
           },
-          items: true,
-          media: { select: { id: true, fileId: true, caption: true } },
+          lease: {
+            select: { id: true, startDate: true, endDate: true, status: true },
+          },
+          items: { include: { maintenanceRequest: { select: { id: true, status: true } } } },
+          media: {
+            include: { file: { select: { id: true, fileName: true, mimeType: true } } },
+            orderBy: { createdAt: 'asc' },
+          },
+          tenantComments: {
+            include: {
+              tenant: { select: { id: true, legalName: true } },
+              inspectionItem: { select: { id: true, area: true } },
+              resolvedBy: { select: { id: true, name: true } },
+              media: {
+                include: { file: { select: { id: true, fileName: true, mimeType: true } } },
+              },
+            },
+            orderBy: { createdAt: 'asc' },
+          },
+          inspector: { select: { id: true, name: true, email: true, phone: true } },
+          reviewedBy: { select: { id: true, name: true } },
         },
-        orderBy: { inspectedAt: 'desc' },
+        orderBy: [
+          { scheduledAt: { sort: 'desc', nulls: 'last' } },
+          { createdAt: 'desc' },
+        ],
       }),
+      userId
+        ? this.prisma.notification.findMany({
+            where: {
+              userId,
+              organisationId,
+              channel: 'IN_APP',
+              template: { startsWith: 'inspection_' },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+            select: {
+              id: true,
+              template: true,
+              payload: true,
+              createdAt: true,
+              status: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+    return {
+      inspections,
+      notifications,
     };
   }
 
@@ -1940,7 +2317,15 @@ export class LandlordService {
     input: InspectionInput,
   ) {
     assertCanManage(role);
-    const inspection = await this.prisma.$transaction(async (transaction) => {
+    const scheduledAtValue = input.scheduledAt ?? input.inspectedAt;
+    if (!scheduledAtValue) {
+      throw new BadRequestException('A scheduled inspection date and time is required');
+    }
+    const scheduledAt = new Date(scheduledAtValue);
+    if (Number.isNaN(scheduledAt.getTime())) {
+      throw new BadRequestException('The scheduled inspection date and time is invalid');
+    }
+    const result = await this.prisma.$transaction(async (transaction) => {
       const unit = await transaction.unit.findFirst({
         where: { id: input.unitId, property: { organisationId } },
         select: { id: true },
@@ -1966,16 +2351,47 @@ export class LandlordService {
           throw new BadRequestException('Inspector must be an active organisation member');
         }
       }
+      const lease = input.tenancyId
+        ? await transaction.lease.findFirst({
+            where: {
+              tenancyId: input.tenancyId,
+              status: LeaseStatus.ACTIVE,
+              startDate: { lte: scheduledAt },
+              endDate: { gte: scheduledAt },
+            },
+            orderBy: { startDate: 'desc' },
+            select: { id: true },
+          })
+        : null;
+      if (input.type === InspectionType.MOVE_IN && lease) {
+        const alreadyCreated = await transaction.inspection.findFirst({
+          where: {
+            leaseId: lease.id,
+            type: InspectionType.MOVE_IN,
+            status: { not: InspectionStatus.CANCELLED },
+          },
+          select: { id: true },
+        });
+        if (alreadyCreated) {
+          throw new ConflictException(
+            'A move-in inspection already exists for this lease; schedule that inspection instead',
+          );
+        }
+      }
       const created = await transaction.inspection.create({
         data: {
           unitId: unit.id,
           tenancyId: input.tenancyId,
+          leaseId: lease?.id,
           type: input.type,
-          inspectorId: input.inspectorId,
-          inspectedAt: new Date(input.inspectedAt),
-          status: new Date(input.inspectedAt) > new Date()
-            ? 'SCHEDULED'
-            : 'COMPLETED',
+          inspectorId: input.inspectorName?.trim() || input.inspectorPhone?.trim()
+            ? null
+            : input.inspectorId ?? userId,
+          inspectorName: input.inspectorName?.trim() || null,
+          inspectorPhone: input.inspectorPhone?.trim() || null,
+          scheduledAt,
+          tenantNote: input.tenantNote?.trim() || null,
+          status: InspectionStatus.SCHEDULED,
           items: {
             create: (input.items ?? []).map((item) => ({
               area: item.area.trim(),
@@ -1986,10 +2402,467 @@ export class LandlordService {
         },
         include: { items: true },
       });
-      await addAudit(transaction, organisationId, userId, 'inspection.completed', 'inspection', created.id);
+      await addAudit(transaction, organisationId, userId, 'inspection.scheduled', 'inspection', created.id);
       return created;
     });
+    await this.notifyManagerOfInspection(organisationId, result.id);
+    await this.notifyTenantOfInspection(organisationId, result.id, 'scheduled');
+    return { inspection: result };
+  }
+
+  async scheduleInspection(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    inspectionId: string,
+    input: InspectionScheduleInput,
+  ) {
+    assertCanManage(role);
+    const scheduledAt = new Date(input.scheduledAt);
+    if (Number.isNaN(scheduledAt.getTime())) {
+      throw new BadRequestException('The scheduled inspection date and time is invalid');
+    }
+    const inspection = await this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.inspection.findFirst({
+        where: {
+          id: inspectionId,
+          unit: { property: { organisationId } },
+          status: { in: [InspectionStatus.PENDING, InspectionStatus.SCHEDULED] },
+        },
+        select: { id: true },
+      });
+      if (!existing) {
+        throw new ConflictException('Only a pending or scheduled inspection can be scheduled');
+      }
+      if (input.inspectorId) {
+        const member = await transaction.organisationMember.findUnique({
+          where: {
+            organisationId_userId: { organisationId, userId: input.inspectorId },
+          },
+          select: { status: true },
+        });
+        if (member?.status !== MembershipStatus.ACTIVE) {
+          throw new BadRequestException('Inspector must be an active organisation member');
+        }
+      }
+      const updated = await transaction.inspection.update({
+        where: { id: existing.id },
+        data: {
+          scheduledAt,
+          status: InspectionStatus.SCHEDULED,
+          inspectorId: input.inspectorName?.trim() || input.inspectorPhone?.trim()
+            ? null
+            : input.inspectorId,
+          inspectorName: input.inspectorName?.trim() || null,
+          inspectorPhone: input.inspectorPhone?.trim() || null,
+          ...(input.tenantNote !== undefined
+            ? { tenantNote: input.tenantNote.trim() || null }
+            : {}),
+        },
+      });
+      await addAudit(
+        transaction,
+        organisationId,
+        userId,
+        'inspection.scheduled',
+        'inspection',
+        existing.id,
+        { scheduledAt: scheduledAt.toISOString() },
+      );
+      return updated;
+    });
+    await this.notifyTenantOfInspection(organisationId, inspectionId, 'scheduled');
     return { inspection };
+  }
+
+  async submitInspectionReport(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    inspectionId: string,
+    input: InspectionReportInput,
+  ) {
+    assertCanManage(role);
+    const itemPhotoIds = (input.itemPhotos ?? []).flatMap((item) => item.photoFileIds);
+    const fileIds = [...new Set([...(input.photoFileIds ?? []), ...itemPhotoIds])];
+    const itemAreas = new Set(input.items.map((item) => item.area.trim().toLocaleLowerCase()));
+    if ((input.itemPhotos ?? []).some((item) => !itemAreas.has(item.area.trim().toLocaleLowerCase()))) {
+      throw new BadRequestException('Inspection photos must belong to a submitted checklist area');
+    }
+    if (input.items.some((item) => item.condition === 'NOT_INSPECTED')) {
+      throw new BadRequestException('Mark every checklist area before submitting the inspection');
+    }
+    if (!input.items.length && !input.reportNotes?.trim()) {
+      throw new BadRequestException('Add inspection findings or report notes before submitting');
+    }
+    const inspection = await this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.inspection.findFirst({
+        where: { id: inspectionId, unit: { property: { organisationId } } },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Inspection was not found in this organisation');
+      if (
+        existing.status !== InspectionStatus.IN_PROGRESS &&
+        existing.status !== InspectionStatus.DISPUTED
+      ) {
+        throw new ConflictException('Start the inspection or resolve its flagged findings before submitting the report');
+      }
+      const openDisputes = existing.status === InspectionStatus.DISPUTED
+        ? await transaction.inspectionTenantComment.findMany({
+            where: { inspectionId: existing.id, isDispute: true, resolvedAt: null },
+            include: { inspectionItem: { select: { area: true } } },
+          })
+        : [];
+      const acceptedCommentIds = new Set(input.resolvedTenantCommentIds ?? []);
+      if (
+        openDisputes.length &&
+        (acceptedCommentIds.size !== openDisputes.length ||
+          openDisputes.some((comment) => !acceptedCommentIds.has(comment.id)))
+      ) {
+        throw new ConflictException('Resolve every flagged finding before submitting the updated baseline');
+      }
+      if (!openDisputes.length && acceptedCommentIds.size) {
+        throw new BadRequestException('A resolved tenant comment does not belong to an open finding');
+      }
+      const files = fileIds.length
+        ? await transaction.storedFile.findMany({
+            where: {
+              id: { in: fileIds },
+              organisationId,
+              uploadStatus: 'UPLOADED',
+              mimeType: { in: ['image/jpeg', 'image/png', 'image/webp'] },
+            },
+            select: { id: true },
+          })
+        : [];
+      if (files.length !== fileIds.length) {
+        throw new BadRequestException('One or more inspection photos are not available');
+      }
+      await this.saveInspectionItems(transaction, existing.id, input.items);
+      const savedItems = await transaction.inspectionItem.findMany({
+        where: { inspectionId: existing.id },
+        select: { id: true, area: true, notes: true },
+      });
+      const resolvedAt = new Date();
+      for (const comment of openDisputes) {
+        const baseline = savedItems.find((item) =>
+          item.area.toLocaleLowerCase() === comment.inspectionItem?.area.toLocaleLowerCase(),
+        );
+        await transaction.inspectionTenantComment.update({
+          where: { id: comment.id },
+          data: {
+            resolvedAt,
+            resolvedByUserId: userId,
+            resolutionNote: baseline?.notes || 'Accepted into the updated inspection baseline.',
+          },
+        });
+      }
+      const updated = await transaction.inspection.update({
+        where: { id: existing.id },
+        data: {
+          status: InspectionStatus.AWAITING_TENANT_REVIEW,
+          inspectedAt: new Date(),
+          reviewedByUserId: userId,
+          reviewedAt: new Date(),
+          reportNotes: input.reportNotes?.trim() || null,
+          ...(input.tenantNote !== undefined
+            ? { tenantNote: input.tenantNote.trim() || null }
+            : {}),
+          media: {
+            deleteMany: { tenantCommentId: null, uploadedByTenantId: null },
+            create: [
+              ...(input.photoFileIds ?? []).map((fileId) => ({ fileId })),
+              ...(input.itemPhotos ?? []).flatMap((item) =>
+                item.photoFileIds.map((fileId) => ({
+                  fileId,
+                  caption: item.area.trim(),
+                })),
+              ),
+            ],
+          },
+        },
+        include: {
+          items: { include: { maintenanceRequest: { select: { id: true, status: true } } } },
+          media: { select: { id: true, fileId: true, caption: true, uploadedByTenantId: true } },
+        },
+      });
+      await addAudit(transaction, organisationId, userId, 'inspection.report_submitted', 'inspection', existing.id);
+      return updated;
+    }, { maxWait: 10_000, timeout: 20_000 });
+    await this.notifyTenantOfInspection(
+      organisationId,
+      inspectionId,
+      'report-submitted',
+    );
+    return { inspection };
+  }
+
+  async saveInspectionDraft(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    inspectionId: string,
+    input: InspectionReportInput,
+  ) {
+    assertCanManage(role);
+    const itemPhotoIds = (input.itemPhotos ?? []).flatMap((item) => item.photoFileIds);
+    const fileIds = [...new Set([...(input.photoFileIds ?? []), ...itemPhotoIds])];
+    const itemAreas = new Set(input.items.map((item) => item.area.trim().toLocaleLowerCase()));
+    if ((input.itemPhotos ?? []).some((item) => !itemAreas.has(item.area.trim().toLocaleLowerCase()))) {
+      throw new BadRequestException('Inspection photos must belong to a submitted checklist area');
+    }
+    const inspection = await this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.inspection.findFirst({
+        where: { id: inspectionId, unit: { property: { organisationId } } },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Inspection was not found in this organisation');
+      if (existing.status !== InspectionStatus.IN_PROGRESS) {
+        throw new ConflictException('Start the inspection before saving a draft');
+      }
+      const files = fileIds.length
+        ? await transaction.storedFile.findMany({
+            where: {
+              id: { in: fileIds },
+              organisationId,
+              uploadStatus: 'UPLOADED',
+              mimeType: { in: ['image/jpeg', 'image/png', 'image/webp'] },
+            },
+            select: { id: true },
+          })
+        : [];
+      if (files.length !== fileIds.length) {
+        throw new BadRequestException('One or more inspection photos are not available');
+      }
+      await this.saveInspectionItems(transaction, existing.id, input.items);
+      const updated = await transaction.inspection.update({
+        where: { id: existing.id },
+        data: {
+          reportNotes: input.reportNotes?.trim() || null,
+          ...(input.tenantNote !== undefined
+            ? { tenantNote: input.tenantNote.trim() || null }
+            : {}),
+          media: {
+            deleteMany: { tenantCommentId: null, uploadedByTenantId: null },
+            create: [
+              ...(input.photoFileIds ?? []).map((fileId) => ({ fileId })),
+              ...(input.itemPhotos ?? []).flatMap((item) =>
+                item.photoFileIds.map((fileId) => ({
+                  fileId,
+                  caption: item.area.trim(),
+                })),
+              ),
+            ],
+          },
+        },
+        include: {
+          items: { include: { maintenanceRequest: { select: { id: true, status: true } } } },
+          media: { select: { id: true, fileId: true, caption: true, uploadedByTenantId: true } },
+        },
+      });
+      await addAudit(transaction, organisationId, userId, 'inspection.draft_saved', 'inspection', existing.id);
+      return updated;
+    }, { maxWait: 10_000, timeout: 20_000 });
+    return { inspection };
+  }
+
+  private async saveInspectionItems(
+    transaction: Prisma.TransactionClient,
+    inspectionId: string,
+    items: InspectionItemInput[],
+  ): Promise<void> {
+    const existing = await transaction.inspectionItem.findMany({
+      where: { inspectionId },
+      include: { maintenanceRequest: { select: { id: true } } },
+    });
+    const existingById = new Map(existing.map((item) => [item.id, item]));
+    const retainedIds = new Set<string>();
+
+    for (const item of items) {
+      const data = {
+        area: item.area.trim(),
+        condition: item.condition.trim(),
+        notes: item.notes?.trim() || null,
+      };
+      if (item.id) {
+        if (!existingById.has(item.id)) {
+          throw new BadRequestException('An inspection checklist item does not belong to this inspection');
+        }
+        if (retainedIds.has(item.id)) {
+          throw new BadRequestException('An inspection checklist item was submitted more than once');
+        }
+        await transaction.inspectionItem.update({ where: { id: item.id }, data });
+        retainedIds.add(item.id);
+      } else {
+        const created = await transaction.inspectionItem.create({
+          data: { inspectionId, ...data },
+        });
+        retainedIds.add(created.id);
+      }
+    }
+
+    for (const item of existing) {
+      if (item.maintenanceRequest || retainedIds.has(item.id)) {
+        retainedIds.add(item.id);
+      }
+    }
+    await transaction.inspectionItem.deleteMany({
+      where: {
+        inspectionId,
+        ...(retainedIds.size ? { id: { notIn: [...retainedIds] } } : {}),
+      },
+    });
+  }
+
+  async startInspection(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    inspectionId: string,
+  ) {
+    assertCanManage(role);
+    const inspection = await this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.inspection.findFirst({
+        where: { id: inspectionId, unit: { property: { organisationId } } },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Inspection was not found in this organisation');
+      if (existing.status !== InspectionStatus.SCHEDULED) {
+        throw new ConflictException('Only a scheduled inspection can be started');
+      }
+      const started = await transaction.inspection.update({
+        where: { id: existing.id },
+        data: { status: InspectionStatus.IN_PROGRESS },
+      });
+      await addAudit(transaction, organisationId, userId, 'inspection.started', 'inspection', existing.id);
+      return started;
+    });
+    return { inspection };
+  }
+
+  async reviewInspection(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    inspectionId: string,
+    input: InspectionReviewInput,
+  ) {
+    assertCanManage(role);
+    const inspection = await this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.inspection.findFirst({
+        where: { id: inspectionId, unit: { property: { organisationId } } },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Inspection was not found in this organisation');
+      if (
+        existing.status !== InspectionStatus.REPORT_SUBMITTED &&
+        existing.status !== InspectionStatus.AWAITING_TENANT_REVIEW &&
+        existing.status !== InspectionStatus.DISPUTED
+      ) {
+        throw new ConflictException('Only a submitted inspection report can be reviewed');
+      }
+      if (existing.status === InspectionStatus.DISPUTED && !input.reviewNotes?.trim()) {
+        throw new BadRequestException('Add a resolution note before closing a disputed inspection');
+      }
+      const reviewedAt = new Date();
+      if (existing.status === InspectionStatus.DISPUTED) {
+        await transaction.inspectionTenantComment.updateMany({
+          where: {
+            inspectionId: existing.id,
+            isDispute: true,
+            resolvedAt: null,
+          },
+          data: {
+            resolvedAt: reviewedAt,
+            resolvedByUserId: userId,
+            resolutionNote: input.reviewNotes?.trim() || null,
+          },
+        });
+      }
+      const reviewed = await transaction.inspection.update({
+        where: { id: existing.id },
+        data: {
+          status: InspectionStatus.COMPLETED,
+          reviewedByUserId: userId,
+          reviewedAt,
+          reviewNotes: input.reviewNotes?.trim() || null,
+        },
+      });
+      await addAudit(transaction, organisationId, userId, 'inspection.report_reviewed', 'inspection', existing.id);
+      return reviewed;
+    });
+    await this.notifyTenantOfInspection(
+      organisationId,
+      inspectionId,
+      'reviewed',
+    );
+    return { inspection };
+  }
+
+  async createMaintenanceFromInspectionItem(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    itemId: string,
+    input: CreateInspectionMaintenanceInput,
+  ) {
+    assertCanManage(role);
+    const request = await this.prisma.$transaction(async (transaction) => {
+      const item = await transaction.inspectionItem.findFirst({
+        where: {
+          id: itemId,
+          inspection: { unit: { property: { organisationId } } },
+        },
+        include: {
+          inspection: {
+            select: {
+              id: true,
+              unitId: true,
+              tenancy: { select: { tenantId: true } },
+            },
+          },
+          maintenanceRequest: { select: { id: true } },
+        },
+      });
+      if (!item) throw new NotFoundException('Inspection finding was not found in this organisation');
+      if (item.maintenanceRequest) {
+        throw new ConflictException('A maintenance request already exists for this inspection finding');
+      }
+      const description = input.description?.trim() ||
+        item.notes?.trim() ||
+        `${item.area}: ${item.condition}`;
+      const created = await transaction.maintenanceRequest.create({
+        data: {
+          unitId: item.inspection.unitId,
+          tenantId: item.inspection.tenancy?.tenantId,
+          category: item.area,
+          description,
+          priority: input.priority,
+          sourceInspectionId: item.inspection.id,
+          sourceInspectionItemId: item.id,
+          activities: {
+            create: {
+              actorUserId: userId,
+              actorLabel: 'Property manager',
+              action: 'CREATED_FROM_INSPECTION',
+              toStatus: MaintenanceStatus.SUBMITTED,
+              details: `Created from inspection finding: ${item.area}`,
+            },
+          },
+        },
+      });
+      await addAudit(
+        transaction,
+        organisationId,
+        userId,
+        'maintenance.created_from_inspection',
+        'maintenance_request',
+        created.id,
+        { inspectionId: item.inspection.id, inspectionItemId: item.id },
+      );
+      return created;
+    });
+    return { request };
   }
 
   async attachInspectionMedia(
@@ -2057,14 +2930,27 @@ export class LandlordService {
     input: ChargeInput,
   ) {
     assertCanManage(role);
+    const periodBounds = rentPeriodBounds(input.period);
     try {
       const charge = await this.prisma.$transaction(async (transaction) => {
         const tenancy = await transaction.tenancy.findFirst({
           where: { id: input.tenancyId, unit: { property: { organisationId } } },
           select: { id: true, status: true },
         });
-        if (!tenancy || tenancy.status === TenancyStatus.ENDED || tenancy.status === TenancyStatus.TERMINATED) {
+        if (!tenancy || tenancy.status !== TenancyStatus.ACTIVE) {
           throw new NotFoundException('Active tenancy was not found in this organisation');
+        }
+        const lease = await transaction.lease.findFirst({
+          where: {
+            tenancyId: tenancy.id,
+            status: LeaseStatus.ACTIVE,
+            startDate: { lte: periodBounds.end },
+            endDate: { gte: periodBounds.start },
+          },
+          select: { id: true },
+        });
+        if (!lease) {
+          throw new ConflictException('An active lease covering the selected rent month is required to create a rent charge');
         }
         await assertWholeFrancsIfRwf(transaction, organisationId, [input.amount]);
         const value = amount(input.amount, 'Charge');
@@ -2090,7 +2976,11 @@ export class LandlordService {
         return appliedCredit.gt(0)
           ? transaction.rentCharge.findUniqueOrThrow({ where: { id: created.id } })
           : created;
-      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      }, {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 10_000,
+        timeout: 20_000,
+      });
       return { charge };
     } catch (error) {
       if (isUniqueConflict(error)) {
@@ -2210,6 +3100,136 @@ export class LandlordService {
     };
   }
 
+  async listTenantPaymentReports(
+    organisationId: string,
+    role?: MembershipRole,
+    userId?: string,
+  ) {
+    return {
+      reports: await this.prisma.tenantPaymentReport.findMany({
+        where: {
+          tenancy: {
+            ...tenancyPropertyScope(organisationId, role, userId),
+          },
+        },
+        include: {
+          tenant: { select: { id: true, legalName: true } },
+          tenancy: {
+            select: {
+              id: true,
+              unit: {
+                select: {
+                  unitNumber: true,
+                  property: { select: { name: true, id: true } },
+                },
+              },
+            },
+          },
+          proofFile: { select: { id: true, fileName: true, mimeType: true } },
+          submittedBy: { select: { name: true } },
+          reviewedBy: { select: { name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    };
+  }
+
+  async reviewTenantPaymentReport(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    reportId: string,
+    input: TenantPaymentReportReviewInput,
+  ) {
+    assertCanManage(role);
+    const rejectionReason = input.status === 'REJECTED'
+      ? input.managerNote?.trim()
+      : undefined;
+    if (input.status === 'REJECTED' && !rejectionReason) {
+      throw new BadRequestException('Provide a reason when rejecting a tenant payment report');
+    }
+    const review = await this.prisma.$transaction(async (transaction) => {
+      const report = await transaction.tenantPaymentReport.findFirst({
+        where: {
+          id: reportId,
+          tenancy: {
+            ...tenancyPropertyScope(organisationId, role, userId),
+          },
+        },
+        select: { id: true, status: true },
+      });
+      if (!report) throw new NotFoundException('Tenant payment report was not found');
+      if (report.status !== 'PENDING') {
+        throw new ConflictException('This tenant payment report has already been reviewed');
+      }
+      const updated = await transaction.tenantPaymentReport.update({
+        where: { id: report.id },
+        data: {
+          status: input.status,
+          managerNote: input.managerNote?.trim() || null,
+          reviewedByUserId: userId,
+          reviewedAt: new Date(),
+        },
+        include: {
+          tenant: { select: { id: true, legalName: true, email: true } },
+          tenancy: {
+            select: {
+              id: true,
+              rentalSpaceLabel: true,
+              property: {
+                select: {
+                  name: true,
+                  organisation: { select: { currency: true } },
+                },
+              },
+              unit: {
+                select: { unitNumber: true },
+              },
+            },
+          },
+          proofFile: { select: { id: true, fileName: true, mimeType: true } },
+        },
+      });
+      await addAudit(
+        transaction,
+        organisationId,
+        userId,
+        'tenant_payment_report.reviewed',
+        'tenant_payment_report',
+        report.id,
+        { status: input.status },
+      );
+      return updated;
+    });
+    const tenantNotified = await this.notifyTenantPaymentReport(
+      review.id,
+      review.tenant.email,
+      {
+        status: input.status,
+        tenantName: review.tenant.legalName,
+        propertyName: review.tenancy.property.name,
+        unitLabel:
+          review.tenancy.unit?.unitNumber ??
+          review.tenancy.rentalSpaceLabel ??
+          'Rental space',
+        amount: review.amount.toString(),
+        currency: review.tenancy.property.organisation.currency,
+        rentPeriod: review.rentPeriod,
+        receivedAt: review.receivedAt,
+        paymentMethod: review.method,
+        reference: review.reference,
+        rejectionReason,
+      },
+    );
+    return {
+      report: {
+        ...review,
+        tenant: { id: review.tenant.id, legalName: review.tenant.legalName },
+      },
+      tenantNotified,
+    };
+  }
+
   async createPayment(
     organisationId: string,
     userId: string,
@@ -2217,6 +3237,17 @@ export class LandlordService {
     input: PaymentInput,
   ) {
     assertCanManage(role);
+    const periodBased = input.allocationStrategy === 'PERIOD';
+    if (periodBased && (!input.tenancyId || !input.rentPeriod)) {
+      throw new BadRequestException('A tenancy and rent month are required for period-based allocation');
+    }
+    if (periodBased && input.allocations.length) {
+      throw new BadRequestException('Period-based payments are allocated automatically to the selected rent month');
+    }
+    if (!periodBased && input.allocations.length === 0) {
+      throw new BadRequestException('Select a rent charge or record the payment for a selected rent month');
+    }
+    const periodBounds = input.rentPeriod ? rentPeriodBounds(input.rentPeriod) : null;
     const paymentAmount = amount(input.amount, 'Payment');
     const allocationTotal = input.allocations.reduce(
       (total, allocation) => total.plus(amount(allocation.amount, 'Allocation')),
@@ -2229,7 +3260,7 @@ export class LandlordService {
       throw new BadRequestException('Each rent charge can only be allocated once per payment');
     }
 
-    const payment = await this.prisma.$transaction(async (transaction) => {
+    const result = await this.prisma.$transaction(async (transaction) => {
       await assertWholeFrancsIfRwf(transaction, organisationId, [
         input.amount,
         ...input.allocations.map((allocation) => allocation.amount),
@@ -2253,6 +3284,54 @@ export class LandlordService {
       if (input.tenancyId && !tenancy) {
         throw new NotFoundException('Active tenancy was not found for this tenant');
       }
+      const tenantPaymentReport = input.tenantPaymentReportId
+        ? await transaction.tenantPaymentReport.findFirst({
+            where: {
+              id: input.tenantPaymentReportId,
+              tenantId: tenant.id,
+              tenancyId: tenancy?.id,
+              status: 'PENDING',
+            },
+            select: {
+              id: true,
+              amount: true,
+              receivedAt: true,
+              rentPeriod: true,
+              method: true,
+              reference: true,
+              proofFileId: true,
+              tenant: { select: { legalName: true, email: true } },
+              tenancy: {
+                select: {
+                  rentalSpaceLabel: true,
+                  property: {
+                    select: {
+                      name: true,
+                      organisation: { select: { currency: true } },
+                    },
+                  },
+                  unit: { select: { unitNumber: true } },
+                },
+              },
+            },
+          })
+        : null;
+      if (input.tenantPaymentReportId && !tenantPaymentReport) {
+        throw new ConflictException('This tenant payment report is no longer pending or does not match the selected tenancy');
+      }
+      if (tenantPaymentReport) {
+        const receivedDate = new Date(input.receivedAt).toISOString().slice(0, 10);
+        if (
+          !periodBased ||
+          input.rentPeriod !== tenantPaymentReport.rentPeriod ||
+          !paymentAmount.equals(tenantPaymentReport.amount) ||
+          input.method !== tenantPaymentReport.method ||
+          receivedDate !== tenantPaymentReport.receivedAt.toISOString().slice(0, 10) ||
+          (input.reference?.trim() || null) !== tenantPaymentReport.reference
+        ) {
+          throw new BadRequestException('Payment details must match the selected tenant report; only its rent allocation can be completed here');
+        }
+      }
       if (input.proofFileId) {
         const proofFile = await transaction.storedFile.findFirst({
           where: {
@@ -2267,64 +3346,107 @@ export class LandlordService {
           throw new BadRequestException('Select a successfully uploaded payment receipt or screenshot');
         }
       }
-      const charges = await transaction.rentCharge.findMany({
-        where: {
-          id: { in: input.allocations.map(({ rentChargeId }) => rentChargeId) },
-          tenancy: {
-            tenantId: tenant.id,
-            unit: { property: { organisationId } },
-          },
-          status: { not: RentChargeStatus.VOID },
-        },
-        select: { id: true, tenancyId: true, balance: true, dueDate: true },
-      });
-      if (charges.length !== input.allocations.length) {
-        throw new NotFoundException('One or more rent charges do not belong to this tenant');
-      }
-      const byId = new Map(charges.map((charge) => [charge.id, charge]));
-      for (const allocation of input.allocations) {
-        const charge = byId.get(allocation.rentChargeId);
-        if (!charge || amount(allocation.amount, 'Allocation').gt(charge.balance)) {
-          throw new ConflictException('An allocation cannot exceed its rent charge balance');
-        }
-      }
-      if (input.allocationStrategy === 'FIFO') {
-        if (!tenancy) {
-          throw new BadRequestException('A tenancy is required for oldest-first payment allocation');
-        }
-        if (charges.some((charge) => charge.tenancyId !== tenancy.id)) {
-          throw new BadRequestException('FIFO allocations must belong to the selected tenancy');
-        }
-        const openCharges = await transaction.rentCharge.findMany({
-          where: {
-            tenancyId: tenancy.id,
-            status: { not: RentChargeStatus.VOID },
-            balance: { gt: 0 },
-          },
-          select: { id: true, balance: true },
-          orderBy: [{ dueDate: 'asc' }, { period: 'asc' }],
+      let charges: Array<{
+        id: string;
+        tenancyId: string;
+        period: string;
+        balance: Prisma.Decimal;
+        dueDate: Date;
+        status: RentChargeStatus;
+      }>;
+      let allocationsToApply: Array<{ rentChargeId: string; amount: Prisma.Decimal }>;
+      if (periodBased && tenancy && periodBounds && input.rentPeriod) {
+        let charge = await transaction.rentCharge.findUnique({
+          where: { tenancyId_period: { tenancyId: tenancy.id, period: input.rentPeriod } },
+          select: { id: true, tenancyId: true, period: true, balance: true, dueDate: true, status: true },
         });
-        let remainingPayment = paymentAmount;
-        const expectedAllocations: Array<{ rentChargeId: string; amount: Prisma.Decimal }> = [];
-        for (const charge of openCharges) {
-          if (remainingPayment.isZero()) break;
-          const allocation = charge.balance.lt(remainingPayment)
-            ? charge.balance
-            : remainingPayment;
-          expectedAllocations.push({ rentChargeId: charge.id, amount: allocation });
-          remainingPayment = remainingPayment.minus(allocation);
+        if (!charge) {
+          const lease = await transaction.lease.findFirst({
+            where: {
+              tenancyId: tenancy.id,
+              status: LeaseStatus.ACTIVE,
+              startDate: { lte: periodBounds.end },
+              endDate: { gte: periodBounds.start },
+            },
+            orderBy: { startDate: 'desc' },
+            select: { rentAmount: true, startDate: true },
+          });
+          if (!lease) {
+            throw new ConflictException(
+              'No rent charge exists for this month, and an active lease covering the month is required to create one',
+            );
+          }
+          const dueDate = rentDueDate(input.rentPeriod, lease.startDate.getUTCDate());
+          charge = await transaction.rentCharge.create({
+            data: {
+              tenancyId: tenancy.id,
+              period: input.rentPeriod,
+              dueDate,
+              amount: lease.rentAmount,
+              balance: lease.rentAmount,
+              status: dueDate < dateOnly(new Date().toISOString())
+                ? RentChargeStatus.OVERDUE
+                : RentChargeStatus.PENDING,
+            },
+            select: { id: true, tenancyId: true, period: true, balance: true, dueDate: true, status: true },
+          });
+          await addAudit(
+            transaction,
+            organisationId,
+            userId,
+            'rent_charge.generated',
+            'rent_charge',
+            charge.id,
+            { period: input.rentPeriod, manualPaymentEntry: true },
+          );
+          await applyUnallocatedPaymentCredits(transaction, charge.id, organisationId);
+          charge = await transaction.rentCharge.findUniqueOrThrow({
+            where: { id: charge.id },
+            select: { id: true, tenancyId: true, period: true, balance: true, dueDate: true, status: true },
+          });
         }
-        if (
-          expectedAllocations.length !== input.allocations.length ||
-          expectedAllocations.some((expected, index) =>
-            input.allocations[index].rentChargeId !== expected.rentChargeId ||
-            !amount(input.allocations[index].amount, 'Allocation').eq(expected.amount),
-          )
-        ) {
-          throw new BadRequestException('Payments must be allocated to outstanding charges oldest first');
+        if (charge.status === RentChargeStatus.VOID) {
+          throw new ConflictException('The rent charge for this month has been voided');
         }
+        charges = [charge];
+        allocationsToApply = charge.balance.gt(0)
+          ? [{
+              rentChargeId: charge.id,
+              amount: charge.balance.lt(paymentAmount) ? charge.balance : paymentAmount,
+            }]
+          : [];
+      } else {
+        charges = await transaction.rentCharge.findMany({
+          where: {
+            id: { in: input.allocations.map(({ rentChargeId }) => rentChargeId) },
+            tenancy: {
+              tenantId: tenant.id,
+              unit: { property: { organisationId } },
+            },
+            status: { not: RentChargeStatus.VOID },
+          },
+          select: { id: true, tenancyId: true, period: true, balance: true, dueDate: true, status: true },
+        });
+        if (charges.length !== input.allocations.length) {
+          throw new NotFoundException('One or more rent charges do not belong to this tenant');
+        }
+        const byId = new Map(charges.map((charge) => [charge.id, charge]));
+        for (const allocation of input.allocations) {
+          const charge = byId.get(allocation.rentChargeId);
+          if (!charge || amount(allocation.amount, 'Allocation').gt(charge.balance)) {
+            throw new ConflictException('An allocation cannot exceed its rent charge balance');
+          }
+        }
+        if (new Set(charges.map((charge) => charge.period)).size > 1) {
+          throw new BadRequestException('A rent payment can only be allocated to one rent month');
+        }
+        allocationsToApply = input.allocations.map((allocation) => ({
+          rentChargeId: allocation.rentChargeId,
+          amount: amount(allocation.amount, 'Allocation'),
+        }));
       }
 
+      const byId = new Map(charges.map((charge) => [charge.id, charge]));
       const allocationTenancyIds = new Set(charges.map((charge) => charge.tenancyId));
       const paymentTenancyId = tenancy?.id ??
         (allocationTenancyIds.size === 1 ? [...allocationTenancyIds][0] : undefined);
@@ -2333,7 +3455,7 @@ export class LandlordService {
           organisationId,
           tenantId: tenant.id,
           tenancyId: paymentTenancyId,
-          proofFileId: input.proofFileId,
+          proofFileId: tenantPaymentReport?.proofFileId ?? input.proofFileId,
           amount: paymentAmount,
           method: input.method,
           reference: input.reference?.trim() || null,
@@ -2342,8 +3464,10 @@ export class LandlordService {
           recordedBy: userId,
         },
       });
-      for (const allocation of input.allocations) {
-        const allocatedAmount = amount(allocation.amount, 'Allocation');
+      let appliedAllocationTotal = new Prisma.Decimal(0);
+      for (const allocation of allocationsToApply) {
+        const allocatedAmount = allocation.amount;
+        appliedAllocationTotal = appliedAllocationTotal.plus(allocatedAmount);
         const charge = byId.get(allocation.rentChargeId)!;
         const balance = charge.balance.minus(allocatedAmount);
         await transaction.paymentAllocation.create({
@@ -2376,13 +3500,65 @@ export class LandlordService {
       }
       await addAudit(transaction, organisationId, userId, 'payment.recorded', 'payment', created.id, {
         amount: paymentAmount.toString(),
-        allocationCount: input.allocations.length,
-        unappliedAdvanceCredit: paymentAmount.minus(allocationTotal).toString(),
+        allocationCount: allocationsToApply.length,
+        unappliedAdvanceCredit: paymentAmount.minus(appliedAllocationTotal).toString(),
         manualRecord: true,
       });
-      return created;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    return { payment };
+      if (tenantPaymentReport) {
+        const reviewed = await transaction.tenantPaymentReport.updateMany({
+          where: { id: tenantPaymentReport.id, status: 'PENDING' },
+          data: {
+            status: 'CONFIRMED',
+            reviewedByUserId: userId,
+            reviewedAt: new Date(),
+            managerNote: `Recorded as payment ${created.id}`,
+          },
+        });
+        if (reviewed.count !== 1) {
+          throw new ConflictException('This tenant payment report was already processed');
+        }
+        await addAudit(
+          transaction,
+          organisationId,
+          userId,
+          'tenant_payment_report.confirmed',
+          'tenant_payment_report',
+          tenantPaymentReport.id,
+          { paymentId: created.id },
+        );
+      }
+      return { payment: created, confirmedReport: tenantPaymentReport };
+    }, {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
+    const tenantNotified = result.confirmedReport
+      ? await this.notifyTenantPaymentReport(
+          result.confirmedReport.id,
+          result.confirmedReport.tenant.email,
+          {
+            status: 'CONFIRMED',
+            tenantName: result.confirmedReport.tenant.legalName,
+            propertyName: result.confirmedReport.tenancy.property.name,
+            unitLabel:
+              result.confirmedReport.tenancy.unit?.unitNumber ??
+              result.confirmedReport.tenancy.rentalSpaceLabel ??
+              'Rental space',
+            amount: result.confirmedReport.amount.toString(),
+            currency:
+              result.confirmedReport.tenancy.property.organisation.currency,
+            rentPeriod: result.confirmedReport.rentPeriod,
+            receivedAt: result.confirmedReport.receivedAt,
+            paymentMethod: result.confirmedReport.method,
+            reference: result.confirmedReport.reference,
+          },
+        )
+      : undefined;
+    return {
+      payment: result.payment,
+      ...(result.confirmedReport ? { tenantNotified } : {}),
+    };
   }
 
   async reversePayment(
@@ -2432,6 +3608,180 @@ export class LandlordService {
       return updated;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     return { payment };
+  }
+
+  async reconcilePayment(
+    organisationId: string,
+    userId: string,
+    role: MembershipRole | undefined,
+    paymentId: string,
+    input: PaymentReconciliationInput,
+  ) {
+    assertCanManage(role);
+    const periodBounds = rentPeriodBounds(input.rentPeriod);
+    const result = await this.prisma.$transaction(async (transaction) => {
+      const payment = await transaction.payment.findFirst({
+        where: { id: paymentId, organisationId },
+        include: {
+          allocations: {
+            select: {
+              allocatedAmount: true,
+              rentCharge: { select: { tenancyId: true, period: true } },
+            },
+          },
+        },
+      });
+      if (!payment) throw new NotFoundException('Payment was not found in this organisation');
+      if (payment.reversedAt) throw new ConflictException('A reversed payment cannot be reconciled');
+      if (!payment.tenantId) {
+        throw new ConflictException('This payment has no tenant and cannot be assigned to a rent month');
+      }
+
+      const tenancy = await transaction.tenancy.findFirst({
+        where: {
+          id: input.tenancyId,
+          tenantId: payment.tenantId,
+          ...tenancyPropertyScope(organisationId, role, userId),
+        },
+        select: { id: true, status: true },
+      });
+      if (!tenancy) {
+        throw new NotFoundException('Select a tenancy belonging to this payment and organisation');
+      }
+      if (payment.tenancyId && payment.tenancyId !== tenancy.id) {
+        throw new ConflictException('This payment is already linked to a different tenancy');
+      }
+
+      const allocatedTenancyIds = new Set(
+        payment.allocations.map((allocation) => allocation.rentCharge.tenancyId),
+      );
+      const allocatedPeriods = new Set(
+        payment.allocations.map((allocation) => allocation.rentCharge.period),
+      );
+      if (
+        (allocatedTenancyIds.size > 0 && (allocatedTenancyIds.size !== 1 || !allocatedTenancyIds.has(tenancy.id))) ||
+        (allocatedPeriods.size > 0 && (allocatedPeriods.size !== 1 || !allocatedPeriods.has(input.rentPeriod)))
+      ) {
+        throw new ConflictException('A payment cannot be reconciled across different tenancies or rent months');
+      }
+
+      const alreadyAllocated = payment.allocations.reduce(
+        (total, allocation) => total.plus(allocation.allocatedAmount),
+        new Prisma.Decimal(0),
+      );
+      const availableCredit = payment.amount.minus(alreadyAllocated);
+      if (availableCredit.lte(0)) {
+        throw new ConflictException('This payment has no unallocated balance to reconcile');
+      }
+      await assertWholeFrancsIfRwf(transaction, organisationId, [availableCredit.toString()]);
+
+      let charge = await transaction.rentCharge.findUnique({
+        where: {
+          tenancyId_period: { tenancyId: tenancy.id, period: input.rentPeriod },
+        },
+        select: { id: true, balance: true, dueDate: true, status: true },
+      });
+      if (!charge) {
+        if (tenancy.status !== TenancyStatus.ACTIVE) {
+          throw new ConflictException('An active tenancy and lease are required to create this rent charge');
+        }
+        const lease = await transaction.lease.findFirst({
+          where: {
+            tenancyId: tenancy.id,
+            status: LeaseStatus.ACTIVE,
+            startDate: { lte: periodBounds.end },
+            endDate: { gte: periodBounds.start },
+          },
+          orderBy: { startDate: 'desc' },
+          select: { rentAmount: true, startDate: true },
+        });
+        if (!lease) {
+          throw new ConflictException(
+            'No rent charge exists for this month, and an active lease covering the month is required to create one',
+          );
+        }
+        const dueDate = rentDueDate(input.rentPeriod, lease.startDate.getUTCDate());
+        charge = await transaction.rentCharge.create({
+          data: {
+            tenancyId: tenancy.id,
+            period: input.rentPeriod,
+            dueDate,
+            amount: lease.rentAmount,
+            balance: lease.rentAmount,
+            status: dueDate < dateOnly(new Date().toISOString())
+              ? RentChargeStatus.OVERDUE
+              : RentChargeStatus.PENDING,
+          },
+          select: { id: true, balance: true, dueDate: true, status: true },
+        });
+        await addAudit(
+          transaction,
+          organisationId,
+          userId,
+          'rent_charge.generated',
+          'rent_charge',
+          charge.id,
+          { period: input.rentPeriod, paymentReconciliation: true },
+        );
+      }
+      if (charge.status === RentChargeStatus.VOID) {
+        throw new ConflictException('The rent charge for this month has been voided');
+      }
+      if (charge.balance.lte(0)) {
+        throw new ConflictException('The selected rent month is already fully paid');
+      }
+
+      const allocatedAmount = charge.balance.lt(availableCredit)
+        ? charge.balance
+        : availableCredit;
+      const balance = charge.balance.minus(allocatedAmount);
+      const allocation = await transaction.paymentAllocation.create({
+        data: {
+          paymentId: payment.id,
+          rentChargeId: charge.id,
+          allocatedAmount,
+        },
+      });
+      await transaction.rentCharge.update({
+        where: { id: charge.id },
+        data: {
+          balance,
+          status: balance.isZero()
+            ? RentChargeStatus.PAID
+            : charge.dueDate < dateOnly(new Date().toISOString())
+              ? RentChargeStatus.OVERDUE
+              : RentChargeStatus.PARTIALLY_PAID,
+        },
+      });
+      if (balance.isZero()) {
+        await transaction.notification.updateMany({
+          where: {
+            deduplicationKey: { startsWith: `rent-reminder:${charge.id}:` },
+            status: 'QUEUED',
+          },
+          data: { status: 'CANCELLED' },
+        });
+      }
+      await addAudit(
+        transaction,
+        organisationId,
+        userId,
+        'payment.reconciled',
+        'payment',
+        payment.id,
+        {
+          rentChargeId: charge.id,
+          period: input.rentPeriod,
+          amount: allocatedAmount.toString(),
+        },
+      );
+      return { allocation, rentChargeId: charge.id, period: input.rentPeriod };
+    }, {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
+    return result;
   }
 
   async paymentReceipt(organisationId: string, userId: string, paymentId: string) {
@@ -2822,7 +4172,14 @@ export class LandlordService {
         include: {
           tenant: { select: { id: true, legalName: true } },
           unit: { select: { id: true, unitNumber: true, property: { select: { id: true, name: true } } } },
+          assignedTo: { select: { id: true, name: true, email: true, phone: true } },
           expenses: true,
+          sourceInspection: { select: { id: true, type: true, inspectedAt: true } },
+          media: {
+            include: { file: { select: { id: true, fileName: true, mimeType: true } } },
+            orderBy: { createdAt: 'asc' },
+          },
+          activities: { orderBy: { createdAt: 'asc' } },
         },
         orderBy: { createdAt: 'desc' },
       }),
@@ -2842,6 +4199,21 @@ export class LandlordService {
         select: { id: true },
       });
       if (!unit) throw new NotFoundException('Unit was not found in this organisation');
+      const photoFileIds = [...new Set(input.photoFileIds ?? [])];
+      const files = photoFileIds.length
+        ? await transaction.storedFile.findMany({
+            where: {
+              id: { in: photoFileIds },
+              organisationId,
+              uploadStatus: 'UPLOADED',
+              mimeType: { in: ['image/jpeg', 'image/png', 'image/webp'] },
+            },
+            select: { id: true },
+          })
+        : [];
+      if (files.length !== photoFileIds.length) {
+        throw new BadRequestException('One or more maintenance photos are not available');
+      }
       if (input.tenantId) {
         const tenancy = await transaction.tenancy.findFirst({
           where: {
@@ -2860,6 +4232,26 @@ export class LandlordService {
           category: input.category.trim(),
           description: input.description.trim(),
           priority: input.priority,
+          priorityOverridden: true,
+          assignedPersonName: input.assignedPersonName?.trim() || null,
+          assignedPersonPhone: input.assignedPersonPhone?.trim() || null,
+          shareTechnicianWithTenant: input.shareTechnicianWithTenant ?? true,
+          media: {
+            create: files.map((file) => ({
+              fileId: file.id,
+              stage: MaintenanceMediaStage.REQUEST,
+              uploadedByUserId: userId,
+            })),
+          },
+          activities: {
+            create: {
+              actorUserId: userId,
+              actorLabel: 'Property manager',
+              action: 'REQUEST_CREATED',
+              toStatus: MaintenanceStatus.SUBMITTED,
+              details: 'Manager created a maintenance request',
+            },
+          },
         },
       });
       await addAudit(transaction, organisationId, userId, 'maintenance.created', 'maintenance_request', created.id);
@@ -2879,22 +4271,84 @@ export class LandlordService {
     const request = await this.prisma.$transaction(async (transaction) => {
       const existing = await transaction.maintenanceRequest.findFirst({
         where: { id: requestId, unit: { property: { organisationId } } },
+        include: {
+          tenant: { select: { legalName: true, email: true } },
+          unit: {
+            select: {
+              unitNumber: true,
+              property: { select: { name: true } },
+            },
+          },
+        },
       });
       if (!existing) throw new NotFoundException('Maintenance request was not found in this organisation');
+      const valueChanged = (
+        next: string | undefined,
+        previous: string | null | undefined,
+      ) => {
+        const normalizedNext = next?.trim();
+        return Boolean(normalizedNext) && normalizedNext !== previous?.trim();
+      };
+      const shouldNotifyTenant =
+        existing.status !== input.status ||
+        (input.priority !== undefined && input.priority !== existing.priority) ||
+        valueChanged(input.assignedPersonName, existing.assignedPersonName) ||
+        valueChanged(input.assignedPersonPhone, existing.assignedPersonPhone) ||
+        valueChanged(input.visitDateWindow, existing.visitDateWindow) ||
+        (input.shareTechnicianWithTenant !== undefined &&
+          input.shareTechnicianWithTenant !== existing.shareTechnicianWithTenant) ||
+        valueChanged(input.managerNote, existing.managerNote) ||
+        valueChanged(input.resolutionNotes, existing.resolutionNotes) ||
+        (input.assignedToUserId !== undefined &&
+          input.assignedToUserId !== existing.assignedToUserId);
       await assertWholeFrancsIfRwf(transaction, organisationId, [
         input.estimatedCost,
         input.actualCost,
       ]);
+      const updatingVerifiedCompletion =
+        existing.status === MaintenanceStatus.COMPLETED &&
+        input.status === MaintenanceStatus.COMPLETED;
+      if (
+        input.status === MaintenanceStatus.COMPLETED &&
+        existing.status !== MaintenanceStatus.COMPLETION_REPORTED &&
+        !updatingVerifiedCompletion &&
+        !(
+          (
+            existing.status === MaintenanceStatus.SUBMITTED ||
+            existing.status === MaintenanceStatus.APPROVED ||
+            existing.status === MaintenanceStatus.ASSIGNED ||
+            existing.status === MaintenanceStatus.IN_PROGRESS
+          ) &&
+            input.actualCost !== undefined
+        )
+      ) {
+        throw new ConflictException('A completion report must be submitted before manager verification');
+      }
       const allowed: Record<MaintenanceStatus, MaintenanceStatus[]> = {
-        SUBMITTED: [MaintenanceStatus.SUBMITTED, MaintenanceStatus.APPROVED, MaintenanceStatus.ASSIGNED, MaintenanceStatus.REJECTED],
-        APPROVED: [MaintenanceStatus.APPROVED, MaintenanceStatus.ASSIGNED, MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.REJECTED],
-        ASSIGNED: [MaintenanceStatus.ASSIGNED, MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.REJECTED],
-        IN_PROGRESS: [MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.COMPLETED, MaintenanceStatus.REJECTED],
-        COMPLETED: [MaintenanceStatus.COMPLETED],
+        SUBMITTED: [MaintenanceStatus.SUBMITTED, MaintenanceStatus.APPROVED, MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.COMPLETED, MaintenanceStatus.REJECTED],
+        APPROVED: [MaintenanceStatus.APPROVED, MaintenanceStatus.ASSIGNED, MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.COMPLETED, MaintenanceStatus.REJECTED],
+        ASSIGNED: [MaintenanceStatus.ASSIGNED, MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.COMPLETED],
+        IN_PROGRESS: [MaintenanceStatus.IN_PROGRESS, MaintenanceStatus.COMPLETION_REPORTED, MaintenanceStatus.COMPLETED],
+        COMPLETION_REPORTED: [MaintenanceStatus.COMPLETION_REPORTED, MaintenanceStatus.COMPLETED, MaintenanceStatus.IN_PROGRESS],
+        COMPLETED: [MaintenanceStatus.COMPLETED, MaintenanceStatus.IN_PROGRESS],
         REJECTED: [MaintenanceStatus.REJECTED],
       };
       if (!allowed[existing.status].includes(input.status)) {
         throw new ConflictException(`Cannot move a ${existing.status.toLowerCase()} request to ${input.status.toLowerCase()}`);
+      }
+      if (
+        input.status === MaintenanceStatus.REJECTED &&
+        !input.managerNote?.trim()
+      ) {
+        throw new BadRequestException('Add a reason before rejecting the maintenance request');
+      }
+      if (
+        input.status === MaintenanceStatus.IN_PROGRESS &&
+        (existing.status === MaintenanceStatus.COMPLETION_REPORTED ||
+          existing.status === MaintenanceStatus.COMPLETED) &&
+        !input.managerNote?.trim()
+      ) {
+        throw new BadRequestException('Add a reason before returning or reopening this maintenance request');
       }
       if (input.assignedToUserId) {
         const membership = await transaction.organisationMember.findUnique({
@@ -2913,8 +4367,41 @@ export class LandlordService {
           throw new BadRequestException('Assignee must be an active maintenance staff member');
         }
       }
+      if (
+        input.status === MaintenanceStatus.ASSIGNED &&
+        (input.assignedPersonName !== undefined && !input.assignedPersonName.trim() ||
+          input.assignedPersonPhone !== undefined && !input.assignedPersonPhone.trim() ||
+          input.managerNote !== undefined && !input.managerNote.trim())
+      ) {
+        throw new BadRequestException('Enter the worker name, phone number, and a note before assigning the request');
+      }
+      if (input.status === MaintenanceStatus.ASSIGNED) {
+        const assigningExternalPerson = Boolean(
+          input.assignedPersonName?.trim() || existing.assignedPersonName?.trim(),
+        );
+        const hasTeamMember = !input.assignedPersonName?.trim() &&
+          Boolean(input.assignedToUserId || existing.assignedToUserId);
+        const assignedPersonName = input.assignedPersonName?.trim() || existing.assignedPersonName?.trim();
+        const assignedPersonPhone = input.assignedPersonPhone?.trim() || existing.assignedPersonPhone?.trim();
+        const managerNote = input.managerNote?.trim() || existing.managerNote?.trim();
+        if (assigningExternalPerson && (!assignedPersonName || !assignedPersonPhone || !managerNote)) {
+          throw new BadRequestException('Enter the worker name, phone number, and a note before assigning the request');
+        }
+        if (!assigningExternalPerson && !hasTeamMember) {
+          throw new BadRequestException('Enter the worker name, phone number, and a note before assigning the request');
+        }
+      }
       if (input.actualCost && input.status !== MaintenanceStatus.COMPLETED) {
         throw new BadRequestException('Actual cost can be recorded when completing the request');
+      }
+      if (input.actualCostPayer && input.status !== MaintenanceStatus.COMPLETED) {
+        throw new BadRequestException('The repair cost payer can be recorded when completing the request');
+      }
+      if (
+        input.status === MaintenanceStatus.COMPLETION_REPORTED &&
+        !input.resolutionNotes?.trim()
+      ) {
+        throw new BadRequestException('Add completion notes before submitting a completion report');
       }
       if (input.invoiceFileId && !input.actualCost) {
         throw new BadRequestException('An invoice must be attached with an actual cost');
@@ -2930,39 +4417,162 @@ export class LandlordService {
         });
         if (!file) throw new NotFoundException('Uploaded maintenance invoice was not found in this organisation');
       }
-      if (
-        input.actualCost &&
-        existing.actualCost &&
-        !existing.actualCost.eq(new Prisma.Decimal(input.actualCost))
-      ) {
-        throw new ConflictException('Maintenance actual cost has already been recorded');
+      const photoFileIds = [...new Set(input.completionPhotoFileIds ?? [])];
+      if (photoFileIds.length && input.status !== MaintenanceStatus.COMPLETION_REPORTED) {
+        throw new BadRequestException('Completion photos can only be attached to a completion report');
+      }
+      const files = photoFileIds.length
+        ? await transaction.storedFile.findMany({
+            where: {
+              id: { in: photoFileIds },
+              organisationId,
+              uploadStatus: 'UPLOADED',
+              mimeType: { in: ['image/jpeg', 'image/png', 'image/webp'] },
+            },
+            select: { id: true },
+          })
+        : [];
+      if (files.length !== photoFileIds.length) {
+        throw new BadRequestException('One or more completion photos are not available');
       }
       const updated = await transaction.maintenanceRequest.update({
         where: { id: existing.id },
         data: {
           status: input.status,
-          assignedToUserId: input.assignedToUserId,
+          priority: input.priority,
+          priorityOverridden: input.priority !== undefined &&
+            input.priority !== existing.priority
+            ? true
+            : undefined,
+          assignedToUserId: input.assignedPersonName?.trim()
+            ? null
+            : input.assignedToUserId,
+          assignedPersonName: input.assignedToUserId
+            ? null
+            : input.assignedPersonName?.trim() || undefined,
+          assignedPersonPhone: input.assignedToUserId
+            ? null
+            : input.assignedPersonPhone?.trim() || undefined,
+          shareTechnicianWithTenant: input.shareTechnicianWithTenant,
+          visitDateWindow: input.visitDateWindow !== undefined
+            ? input.visitDateWindow.trim() || null
+            : undefined,
+          managerNote: input.managerNote !== undefined
+            ? input.managerNote.trim() || null
+            : input.assignedToUserId
+              ? null
+              : undefined,
           estimatedCost: input.estimatedCost ? amount(input.estimatedCost, 'Estimated cost') : undefined,
-          actualCost: input.actualCost ? amount(input.actualCost, 'Actual cost') : undefined,
+          actualCost: input.actualCost ? amount(input.actualCost, 'Actual cost', true) : undefined,
+          actualCostPayer: input.actualCostPayer,
           resolutionNotes: input.resolutionNotes?.trim(),
-          completedAt: input.status === MaintenanceStatus.COMPLETED ? new Date() : undefined,
+          completionReportedAt: input.status === MaintenanceStatus.COMPLETION_REPORTED
+            ? new Date()
+            : undefined,
+          completedAt: input.status === MaintenanceStatus.COMPLETED
+            ? new Date()
+            : input.status === MaintenanceStatus.IN_PROGRESS && existing.status === MaintenanceStatus.COMPLETED
+              ? null
+              : undefined,
+          media: {
+            create: files.map((file) => ({
+              fileId: file.id,
+              stage: MaintenanceMediaStage.COMPLETION,
+              uploadedByUserId: userId,
+            })),
+          },
+          activities: {
+            create: {
+              actorUserId: userId,
+              actorLabel: 'Property manager',
+              action: input.status === MaintenanceStatus.COMPLETION_REPORTED
+                ? 'COMPLETION_REPORTED'
+                : input.status === MaintenanceStatus.COMPLETED
+                  ? existing.status === MaintenanceStatus.COMPLETED
+                    ? 'RESOLUTION_COST_UPDATED'
+                    : existing.status !== MaintenanceStatus.COMPLETION_REPORTED
+                      ? 'REQUEST_RESOLVED'
+                      : 'COMPLETION_VERIFIED'
+                  : input.status === MaintenanceStatus.ASSIGNED
+                    ? input.assignedPersonName
+                      ? 'WORKER_ASSIGNED'
+                      : 'TECHNICIAN_ASSIGNED'
+                    : input.status === MaintenanceStatus.IN_PROGRESS &&
+                      (existing.status === MaintenanceStatus.COMPLETED ||
+                        existing.status === MaintenanceStatus.COMPLETION_REPORTED)
+                      ? 'REQUEST_REOPENED'
+                      : 'STATUS_UPDATED',
+              fromStatus: existing.status,
+              toStatus: input.status,
+              details: input.managerNote?.trim()
+                ? [
+                    input.assignedPersonName?.trim()
+                      ? `Assigned to ${input.assignedPersonName.trim()}${input.assignedPersonPhone?.trim() ? ` · ${input.assignedPersonPhone.trim()}` : ''}`
+                      : null,
+                    input.managerNote.trim(),
+                  ].filter(Boolean).join(' — ')
+                : input.resolutionNotes?.trim() ||
+                (input.assignedToUserId && input.assignedToUserId !== existing.assignedToUserId
+                  ? 'Maintenance technician assigned or changed'
+                  : null),
+            },
+          },
         },
       });
-      if (input.actualCost && !existing.actualCost) {
-        await transaction.maintenanceExpense.create({
-          data: {
-            requestId: existing.id,
-            amount: amount(input.actualCost, 'Actual cost'),
-            invoiceFileId: input.invoiceFileId,
-          },
+      if (input.actualCost) {
+        const existingExpense = await transaction.maintenanceExpense.findFirst({
+          where: { requestId: existing.id },
+          select: { id: true },
         });
+        const expenseAmount = amount(input.actualCost, 'Actual cost', true);
+        if (existingExpense) {
+          await transaction.maintenanceExpense.update({
+            where: { id: existingExpense.id },
+            data: {
+              amount: expenseAmount,
+              invoiceFileId: input.invoiceFileId,
+            },
+          });
+        } else {
+          await transaction.maintenanceExpense.create({
+            data: {
+              requestId: existing.id,
+              amount: expenseAmount,
+              invoiceFileId: input.invoiceFileId,
+            },
+          });
+        }
       }
       await addAudit(transaction, organisationId, userId, 'maintenance.updated', 'maintenance_request', requestId, {
         status: input.status,
       });
-      return updated;
+      return {
+        request: updated,
+        shouldNotifyTenant,
+        tenant: existing.tenant,
+        unit: existing.unit,
+      };
     });
-    return { request };
+    if (request.shouldNotifyTenant && request.tenant) {
+      await this.notifyTenantMaintenanceUpdate(requestId, request.tenant.email, {
+        tenantName: request.tenant.legalName,
+        propertyName: request.unit.property.name,
+        unitLabel: request.unit.unitNumber,
+        category: request.request.category,
+        description: request.request.description,
+        priority: request.request.priority,
+        status: request.request.status,
+        assignedPersonName: request.request.shareTechnicianWithTenant !== false
+          ? request.request.assignedPersonName
+          : null,
+        assignedPersonPhone: request.request.shareTechnicianWithTenant !== false
+          ? request.request.assignedPersonPhone
+          : null,
+        managerNote: request.request.managerNote,
+        resolutionNotes: request.request.resolutionNotes,
+      });
+    }
+    return { request: request.request };
   }
 
   async listNotices(organisationId: string, role?: MembershipRole, userId?: string) {
@@ -3040,22 +4650,48 @@ export class LandlordService {
       ...propertyScopeWhere(organisationId, role, userId),
       ...(ownerId ? { propertyOwnerId: ownerId } : {}),
     };
+    const paymentPropertyFilters: Prisma.PaymentWhereInput[] = [];
+    if (role === MembershipRole.MANAGER) {
+      paymentPropertyFilters.push({
+        OR: [
+          {
+            allocations: {
+              some: {
+                rentCharge: {
+                  tenancy: tenancyPropertyScope(organisationId, role, userId),
+                },
+              },
+            },
+          },
+          { tenancy: { is: tenancyPropertyScope(organisationId, role, userId) } },
+        ],
+      });
+    }
+    if (ownerId) {
+      paymentPropertyFilters.push({
+        allocations: {
+          some: {
+            rentCharge: {
+              tenancy: { unit: { property: propertyScope } },
+            },
+          },
+        },
+      });
+    }
     const paymentScope: Prisma.PaymentWhereInput = {
       organisationId,
       reversedAt: null,
       receivedAt: { gte: fromDate, lte: toDate },
-      ...(ownerId
+      ...(paymentPropertyFilters.length ? { AND: paymentPropertyFilters } : {}),
+    };
+    const allocationPropertyScope =
+      role === MembershipRole.MANAGER || ownerId
         ? {
-            allocations: {
-              some: {
-                rentCharge: {
-                  tenancy: { unit: { property: propertyScope } },
-                },
-              },
+            rentCharge: {
+              tenancy: tenancyPropertyScope(organisationId, role, userId),
             },
           }
-        : {}),
-    };
+        : undefined;
     const [
       charges,
       payments,
@@ -3065,6 +4701,9 @@ export class LandlordService {
       maintenanceExpenses,
       deposits,
       occupancy,
+      paymentDetails,
+      propertyExpenseDetails,
+      maintenanceExpenseDetails,
     ] = await Promise.all([
       this.prisma.rentCharge.aggregate({
         where: {
@@ -3081,27 +4720,8 @@ export class LandlordService {
       }),
       this.prisma.paymentAllocation.aggregate({
         where: {
-          payment: {
-            ...paymentScope,
-            ...(ownerId
-              ? {
-                  allocations: {
-                    some: {
-                      rentCharge: {
-                        tenancy: { unit: { property: propertyScope } },
-                      },
-                    },
-                  },
-                }
-              : {}),
-          },
-          ...(ownerId
-            ? {
-                rentCharge: {
-                  tenancy: { unit: { property: propertyScope } },
-                },
-              }
-            : {}),
+          payment: paymentScope,
+          ...(allocationPropertyScope ?? {}),
         },
         _sum: { allocatedAmount: true },
       }),
@@ -3134,6 +4754,92 @@ export class LandlordService {
         where: { property: propertyScope, status: { not: UnitStatus.ARCHIVED } },
         _count: { _all: true },
       }),
+      this.prisma.payment.findMany({
+        where: paymentScope,
+        select: {
+          id: true,
+          amount: true,
+          method: true,
+          reference: true,
+          receivedAt: true,
+          tenant: { select: { legalName: true } },
+          tenancy: {
+            select: {
+              property: { select: { name: true } },
+              unit: {
+                select: {
+                  unitNumber: true,
+                  property: { select: { name: true } },
+                },
+              },
+            },
+          },
+          allocations: {
+            where: allocationPropertyScope,
+            select: {
+              allocatedAmount: true,
+              rentCharge: {
+                select: {
+                  period: true,
+                  tenancy: {
+                    select: {
+                      property: { select: { name: true } },
+                      unit: {
+                        select: {
+                          unitNumber: true,
+                          property: { select: { name: true } },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { receivedAt: 'desc' },
+      }),
+      this.prisma.expense.findMany({
+        where: {
+          property: propertyScope,
+          reversedAt: null,
+          date: { gte: fromDate, lte: toDate },
+        },
+        select: {
+          id: true,
+          amount: true,
+          date: true,
+          category: true,
+          supplier: true,
+          property: { select: { name: true } },
+        },
+        orderBy: { date: 'desc' },
+      }),
+      this.prisma.maintenanceExpense.findMany({
+        where: {
+          request: { unit: { property: propertyScope } },
+          createdAt: { gte: fromDate, lte: toDate },
+        },
+        select: {
+          id: true,
+          amount: true,
+          supplier: true,
+          createdAt: true,
+          request: {
+            select: {
+              category: true,
+              tenant: { select: { legalName: true } },
+              unit: {
+                select: {
+                  unitNumber: true,
+                  property: { select: { name: true } },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
     ]);
     const occupancyCounts = Object.fromEntries(
       occupancy.map((row) => [row.status, row._count._all]),
@@ -3160,6 +4866,55 @@ export class LandlordService {
         propertyExpenses: ordinaryExpenseTotal.toString(),
         maintenanceExpenses: maintenanceExpenseTotal.toString(),
         count: expenses._count._all + maintenanceExpenses._count._all,
+      },
+      sources: {
+        income: paymentDetails.map((payment) => ({
+          id: payment.id,
+          receivedAt: payment.receivedAt,
+          method: payment.method,
+          reference: payment.reference,
+          amount: ownerId
+            ? payment.allocations
+                .reduce(
+                  (total, allocation) => total.plus(allocation.allocatedAmount),
+                  new Prisma.Decimal(0),
+                )
+                .toString()
+            : payment.amount.toString(),
+          tenantName: payment.tenant?.legalName ?? null,
+          propertyName: payment.tenancy?.unit?.property.name ?? payment.tenancy?.property.name ?? null,
+          unitNumber: payment.tenancy?.unit?.unitNumber ?? null,
+          allocations: payment.allocations.map((allocation) => ({
+            amount: allocation.allocatedAmount.toString(),
+            period: allocation.rentCharge.period,
+            propertyName: allocation.rentCharge.tenancy.unit?.property.name ?? allocation.rentCharge.tenancy.property.name,
+            unitNumber: allocation.rentCharge.tenancy.unit?.unitNumber ?? null,
+          })),
+        })),
+        expenses: [
+          ...propertyExpenseDetails.map((expense) => ({
+            id: expense.id,
+            sourceType: 'Property expense',
+            date: expense.date,
+            amount: expense.amount.toString(),
+            category: expense.category,
+            supplier: expense.supplier,
+            propertyName: expense.property.name,
+            unitNumber: null,
+            tenantName: null,
+          })),
+          ...maintenanceExpenseDetails.map((expense) => ({
+            id: expense.id,
+            sourceType: 'Maintenance expense',
+            date: expense.createdAt,
+            amount: expense.amount.toString(),
+            category: expense.request.category,
+            supplier: expense.supplier,
+            propertyName: expense.request.unit.property.name,
+            unitNumber: expense.request.unit.unitNumber,
+            tenantName: expense.request.tenant?.legalName ?? null,
+          })),
+        ].sort((left, right) => right.date.getTime() - left.date.getTime()),
       },
       deposits: {
         received: deposits._sum.receivedAmount?.toString() ?? '0',
@@ -3565,11 +5320,25 @@ export class LandlordService {
     return { member };
   }
 
-  async getSettings(organisationId: string) {
+  async getSettings(
+    organisationId: string,
+    role?: MembershipRole,
+  ) {
     const [organisation, auditLogs] = await Promise.all([
       this.prisma.organisation.findUnique({
         where: { id: organisationId },
-        select: { id: true, name: true, type: true, country: true, currency: true, createdAt: true },
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          country: true,
+          currency: true,
+          landlordLegalName: true,
+          landlordId: true,
+          landlordIdPlace: true,
+          landlordTel: true,
+          createdAt: true,
+        },
       }),
       this.prisma.auditLog.findMany({
         where: { organisationId },
@@ -3579,7 +5348,19 @@ export class LandlordService {
       }),
     ]);
     if (!organisation) throw new NotFoundException('Organisation was not found');
-    return { organisation, auditLogs };
+    const canReadLandlordProfile =
+      role === MembershipRole.OWNER || role === MembershipRole.ADMIN;
+    const { landlordLegalName, landlordId, landlordIdPlace, landlordTel, ...organisationDetails } =
+      organisation;
+    return {
+      organisation: {
+        ...organisationDetails,
+        ...(canReadLandlordProfile
+          ? { landlordLegalName, landlordId, landlordIdPlace, landlordTel }
+          : {}),
+      },
+      auditLogs,
+    };
   }
 
   async updateSettings(
@@ -3598,8 +5379,30 @@ export class LandlordService {
           name: input.name.trim(),
           country: input.country,
           currency: input.currency,
+          ...(input.landlordLegalName !== undefined
+            ? { landlordLegalName: input.landlordLegalName?.trim() || null }
+            : {}),
+          ...(input.landlordId !== undefined
+            ? { landlordId: input.landlordId?.trim() || null }
+            : {}),
+          ...(input.landlordIdPlace !== undefined
+            ? { landlordIdPlace: input.landlordIdPlace?.trim() || null }
+            : {}),
+          ...(input.landlordTel !== undefined
+            ? { landlordTel: input.landlordTel?.trim() || null }
+            : {}),
         },
-        select: { id: true, name: true, type: true, country: true, currency: true },
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          country: true,
+          currency: true,
+          landlordLegalName: true,
+          landlordId: true,
+          landlordIdPlace: true,
+          landlordTel: true,
+        },
       });
       await addAudit(transaction, organisationId, userId, 'organisation.settings_updated', 'organisation', organisationId);
       return updated;
@@ -3626,6 +5429,7 @@ export class LandlordService {
       ? new Date(dateOnly(subscription.nextBillingDate.toISOString()).getTime() + 3 * 86400000)
       : null;
     if (
+      SUBSCRIPTION_ENFORCEMENT_ENABLED &&
       subscription.status === SubscriptionStatus.TRIALING &&
       graceEnd &&
       dateOnly(new Date().toISOString()) > graceEnd

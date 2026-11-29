@@ -1,6 +1,9 @@
+import 'reflect-metadata';
 import {
   DepositTransactionType,
+  InspectionType,
   MembershipRole,
+  MaintenanceStatus,
   PaymentMethod,
   Prisma,
   PropertyStatus,
@@ -9,11 +12,174 @@ import {
 } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigService } from '@nestjs/config';
+import { validate } from 'class-validator';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
+import { InspectionItemPhotosInput } from './dto/landlord.dto.js';
 import { LandlordService } from './landlord.service.js';
 
 const futureDate = new Date(Date.now() + 86400000);
+
+describe('InspectionItemPhotosInput', () => {
+  it('accepts standard UUID v4 photo file IDs', async () => {
+    const input = Object.assign(new InspectionItemPhotosInput(), {
+      area: 'Kitchen',
+      photoFileIds: ['123e4567-e89b-42d3-a456-426614174000'],
+    });
+
+    await expect(validate(input)).resolves.toHaveLength(0);
+  });
+});
+
+describe('LandlordService property manager access', () => {
+  it('creates a property and assigns it to the creating manager', async () => {
+    const transaction = {
+      property: {
+        create: vi.fn().mockResolvedValue({ id: 'property-1' }),
+      },
+      propertyAssignment: {
+        create: vi.fn().mockResolvedValue({}),
+      },
+      auditLog: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const prisma = {
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new LandlordService(
+      prisma as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await expect(
+      service.createProperty('organisation-1', 'manager-1', MembershipRole.MANAGER, {
+        name: 'Manager property',
+        type: PropertyType.APARTMENT,
+        address: 'Kigali, Rwanda',
+      }),
+    ).resolves.toMatchObject({ property: { id: 'property-1' } });
+    expect(transaction.propertyAssignment.create).toHaveBeenCalledWith({
+      data: { propertyId: 'property-1', userId: 'manager-1' },
+    });
+  });
+
+  it('does not let managers assign property ownership when creating a property', async () => {
+    const service = new LandlordService(
+      {} as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await expect(
+      service.createProperty('organisation-1', 'manager-1', MembershipRole.MANAGER, {
+        name: 'Manager property',
+        type: PropertyType.APARTMENT,
+        address: 'Kigali, Rwanda',
+        propertyOwnerId: 'owner-1',
+      }),
+    ).rejects.toThrow('Only owners and administrators can assign property ownership');
+  });
+});
+
+describe('LandlordService financial report sources', () => {
+  it('returns payment and expense details scoped to a manager’s assigned properties', async () => {
+    const paymentFindMany = vi.fn().mockResolvedValue([{
+      id: 'payment-1',
+      amount: new Prisma.Decimal('1200'),
+      receivedAt: new Date('2026-03-10T00:00:00.000Z'),
+      method: PaymentMethod.BANK_TRANSFER,
+      reference: 'BANK-001',
+      tenant: { legalName: 'Tenant One' },
+      tenancy: {
+        property: { name: 'Property One' },
+        unit: { unitNumber: 'A1', property: { name: 'Property One' } },
+      },
+      allocations: [],
+    }]);
+    const expenseFindMany = vi.fn().mockResolvedValue([{
+      id: 'expense-1',
+      amount: new Prisma.Decimal('50'),
+      date: new Date('2026-03-11T00:00:00.000Z'),
+      category: 'Repair',
+      supplier: 'Local Supplier',
+      property: { name: 'Property One' },
+    }]);
+    const transaction = {
+      rentCharge: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { amount: new Prisma.Decimal('1000'), balance: new Prisma.Decimal('0') },
+        }),
+      },
+      payment: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { amount: new Prisma.Decimal('1200') },
+          _count: { _all: 1 },
+        }),
+        findMany: paymentFindMany,
+      },
+      paymentAllocation: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { allocatedAmount: new Prisma.Decimal('1000') },
+        }),
+      },
+      expense: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { amount: new Prisma.Decimal('50') },
+          _count: { _all: 1 },
+        }),
+        findMany: expenseFindMany,
+      },
+      maintenanceExpense: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { amount: new Prisma.Decimal('0') },
+          _count: { _all: 0 },
+        }),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      deposit: {
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { receivedAmount: new Prisma.Decimal('0'), heldBalance: new Prisma.Decimal('0') },
+        }),
+      },
+      unit: { groupBy: vi.fn().mockResolvedValue([]) },
+    };
+    const service = new LandlordService(
+      transaction as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    const report = await service.getFinancialReport(
+      'organisation-1',
+      undefined,
+      undefined,
+      undefined,
+      MembershipRole.MANAGER,
+      'manager-1',
+    );
+
+    expect(report.sources.income).toMatchObject([{
+      tenantName: 'Tenant One',
+      propertyName: 'Property One',
+      unitNumber: 'A1',
+      method: PaymentMethod.BANK_TRANSFER,
+      reference: 'BANK-001',
+      amount: '1200',
+    }]);
+    expect(report.sources.expenses).toMatchObject([{
+      sourceType: 'Property expense',
+      category: 'Repair',
+      propertyName: 'Property One',
+      supplier: 'Local Supplier',
+      amount: '50',
+    }]);
+    expect(JSON.stringify(paymentFindMany.mock.calls[0][0].where)).toContain('"userId":"manager-1"');
+    expect(JSON.stringify(expenseFindMany.mock.calls[0][0].where)).toContain('"userId":"manager-1"');
+  });
+});
 
 function makeTransaction() {
   return {
@@ -22,26 +188,101 @@ function makeTransaction() {
       findMany: vi.fn().mockResolvedValue([
         {
           id: 'charge-1',
+          period: '2026-11',
           balance: new Prisma.Decimal('100.00'),
           dueDate: futureDate,
+          status: 'PENDING',
         },
       ]),
+      findUnique: vi.fn().mockResolvedValue(null),
+      findUniqueOrThrow: vi.fn().mockResolvedValue({
+        id: 'charge-period',
+        tenancyId: 'tenancy-1',
+        balance: new Prisma.Decimal('500.00'),
+        dueDate: futureDate,
+        status: 'PENDING',
+        tenancy: { id: 'tenancy-1', tenantId: 'tenant-1' },
+      }),
+      create: vi.fn().mockResolvedValue({
+        id: 'charge-period',
+        tenancyId: 'tenancy-1',
+        balance: new Prisma.Decimal('500.00'),
+        dueDate: futureDate,
+        status: 'PENDING',
+      }),
       update: vi.fn().mockResolvedValue({}),
     },
     payment: {
       create: vi.fn().mockResolvedValue({ id: 'payment-1' }),
       findFirst: vi.fn(),
+      findMany: vi.fn().mockResolvedValue([]),
       update: vi.fn().mockResolvedValue({ id: 'payment-1' }),
     },
     paymentAllocation: { create: vi.fn().mockResolvedValue({}) },
+    tenancy: { findFirst: vi.fn().mockResolvedValue({ id: 'tenancy-1', status: 'ACTIVE' }) },
+    tenantPaymentReport: {
+      findFirst: vi.fn().mockResolvedValue(null),
+      update: vi.fn().mockResolvedValue({}),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    },
+    lease: { findFirst: vi.fn() },
+    notification: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
     deposit: { findFirst: vi.fn(), update: vi.fn().mockResolvedValue({}) },
     depositTransaction: { create: vi.fn().mockResolvedValue({ id: 'deposit-transaction-1' }) },
+    unit: { findFirst: vi.fn().mockResolvedValue({ id: 'unit-1' }) },
+    inspection: {
+      create: vi.fn().mockResolvedValue({ id: 'inspection-1', status: 'SCHEDULED' }),
+      findFirst: vi.fn(),
+      update: vi.fn().mockResolvedValue({ id: 'inspection-1', status: 'IN_PROGRESS' }),
+    },
+    inspectionItem: {
+      findMany: vi.fn().mockResolvedValue([]),
+      update: vi.fn().mockResolvedValue({}),
+      create: vi.fn().mockResolvedValue({ id: 'inspection-item-1' }),
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    inspectionTenantComment: {
+      findMany: vi.fn().mockResolvedValue([]),
+      update: vi.fn().mockResolvedValue({}),
+    },
+    maintenanceRequest: {
+      findFirst: vi.fn(),
+      update: vi.fn().mockResolvedValue({ id: 'request-1', status: MaintenanceStatus.IN_PROGRESS }),
+    },
+    maintenanceExpense: {
+      findFirst: vi.fn().mockResolvedValue(null),
+      update: vi.fn().mockResolvedValue({ id: 'expense-1' }),
+      create: vi.fn().mockResolvedValue({ id: 'expense-1' }),
+    },
+    storedFile: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn() },
     auditLog: { create: vi.fn().mockResolvedValue({}) },
   };
 }
 
-function serviceFor(transaction: ReturnType<typeof makeTransaction>) {
+function serviceFor(
+  transaction: ReturnType<typeof makeTransaction>,
+  emailService: EmailService = {} as unknown as EmailService,
+) {
   const prisma = {
+    lease: { findMany: vi.fn().mockResolvedValue([]) },
+    inspection: {
+      findFirst: vi.fn().mockResolvedValue({
+        id: 'inspection-1',
+        type: InspectionType.ROUTINE,
+        inspectorId: 'user-1',
+        scheduledAt: new Date(),
+        unit: {
+          unitNumber: '101',
+          property: {
+            name: 'Example Property',
+            organisationId: 'organisation-1',
+            organisation: { ownerUserId: 'owner-1' },
+            assignments: [{ userId: 'user-1' }],
+          },
+        },
+        tenancy: null,
+      }),
+    },
     $transaction: vi.fn(
       async (callback: (value: never) => Promise<unknown>) =>
         callback(transaction as never),
@@ -50,11 +291,17 @@ function serviceFor(transaction: ReturnType<typeof makeTransaction>) {
   return {
     landlord: new LandlordService(
       prisma as unknown as PrismaService,
-      {} as unknown as EmailService,
+      emailService,
       {
         get: () => undefined,
         getOrThrow: () => 'http://localhost:3000',
       } as ConfigService,
+      undefined,
+      {
+        createInApp: vi.fn().mockResolvedValue({}),
+        enqueueEmail: vi.fn().mockResolvedValue(undefined),
+        sendDirectEmail: vi.fn().mockResolvedValue(undefined),
+      } as never,
     ),
     prisma,
   };
@@ -65,6 +312,531 @@ describe('LandlordService payment ledger', () => {
 
   beforeEach(() => {
     tx = makeTransaction();
+  });
+
+  it('loads termination requests as a lease relation when listing leases', async () => {
+    const { landlord, prisma } = serviceFor(makeTransaction());
+
+    await landlord.listLeases('organisation-1', MembershipRole.OWNER, 'user-1');
+
+    expect(prisma.lease.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          terminationRequests: expect.objectContaining({
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          }),
+          tenantLeaseOnboarding: expect.objectContaining({
+            select: expect.objectContaining({
+              snapshots: expect.any(Object),
+            }),
+          }),
+        }),
+      }),
+    );
+  });
+
+  describe('LandlordService inspection and maintenance workflow', () => {
+    it('creates inspections as scheduled even when the appointment date has passed', async () => {
+      const tx = makeTransaction();
+      const { landlord } = serviceFor(tx);
+
+      await landlord.createInspection('organisation-1', 'user-1', MembershipRole.OWNER, {
+        unitId: 'unit-1',
+        type: InspectionType.ROUTINE,
+        inspectedAt: '2026-01-01T10:00:00.000Z',
+        items: [],
+      });
+
+      expect(tx.inspection.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'SCHEDULED',
+            inspectorId: 'user-1',
+          }),
+        }),
+      );
+    });
+
+    it('stores external inspector details and a tenant note without assigning an organisation member', async () => {
+      const tx = makeTransaction();
+      const { landlord } = serviceFor(tx);
+
+      await landlord.createInspection('organisation-1', 'user-1', MembershipRole.OWNER, {
+        unitId: 'unit-1',
+        type: InspectionType.ROUTINE,
+        scheduledAt: new Date(Date.now() + 86400000).toISOString(),
+        inspectorName: 'Local Inspector',
+        inspectorPhone: '+250 788 000 000',
+        tenantNote: 'Please confirm access to the unit.',
+        items: [],
+      });
+
+      expect(tx.inspection.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            inspectorId: null,
+            inspectorName: 'Local Inspector',
+            inspectorPhone: '+250 788 000 000',
+            tenantNote: 'Please confirm access to the unit.',
+          }),
+        }),
+      );
+    });
+
+    it('updates existing inspection findings without deleting maintenance-linked items', async () => {
+      const tx = makeTransaction();
+      tx.inspection.findFirst.mockResolvedValue({ id: 'inspection-1', status: 'IN_PROGRESS' });
+      tx.inspectionItem.findMany.mockResolvedValue([
+        { id: 'inspection-item-1', maintenanceRequest: { id: 'request-1' } },
+      ]);
+      const { landlord } = serviceFor(tx);
+
+      await landlord.saveInspectionDraft('organisation-1', 'user-1', MembershipRole.OWNER, 'inspection-1', {
+        items: [{
+          id: 'inspection-item-1',
+          area: 'Kitchen',
+          condition: 'NEEDS_REPAIR',
+          notes: 'Repair the leaking sink.',
+        }],
+      });
+
+      expect(tx.inspectionItem.update).toHaveBeenCalledWith({
+        where: { id: 'inspection-item-1' },
+        data: {
+          area: 'Kitchen',
+          condition: 'NEEDS_REPAIR',
+          notes: 'Repair the leaking sink.',
+        },
+      });
+      expect(tx.inspectionItem.deleteMany).toHaveBeenCalledWith({
+        where: { inspectionId: 'inspection-1', id: { notIn: ['inspection-item-1'] } },
+      });
+    });
+
+    it('resubmits a disputed report only after resolving every flagged item', async () => {
+      const tx = makeTransaction();
+      tx.inspection.findFirst.mockResolvedValue({ id: 'inspection-1', status: 'DISPUTED' });
+      tx.inspectionTenantComment.findMany.mockResolvedValue([{
+        id: 'comment-1',
+        inspectionItem: { area: 'Doors and windows' },
+      }]);
+      tx.inspectionItem.findMany
+        .mockResolvedValueOnce([{
+          id: 'item-1',
+          area: 'Doors and windows',
+          maintenanceRequest: null,
+        }])
+        .mockResolvedValueOnce([{
+          id: 'item-1',
+          area: 'Doors and windows',
+          notes: 'Window frame repaired and accepted.',
+        }]);
+      const { landlord } = serviceFor(tx);
+
+      await landlord.submitInspectionReport(
+        'organisation-1',
+        'manager-1',
+        MembershipRole.OWNER,
+        'inspection-1',
+        {
+          items: [{
+            id: 'item-1',
+            area: 'Doors and windows',
+            condition: 'FAIR',
+            notes: 'Window frame repaired and accepted.',
+          }],
+          resolvedTenantCommentIds: ['comment-1'],
+        },
+      );
+
+      expect(tx.inspectionTenantComment.update).toHaveBeenCalledWith({
+        where: { id: 'comment-1' },
+        data: expect.objectContaining({
+          resolvedByUserId: 'manager-1',
+          resolutionNote: 'Window frame repaired and accepted.',
+          resolvedAt: expect.any(Date),
+        }),
+      });
+      expect(tx.inspection.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'AWAITING_TENANT_REVIEW',
+          reviewedByUserId: 'manager-1',
+          reviewedAt: expect.any(Date),
+        }),
+      }));
+    });
+
+    it('requires a completion report before a manager can verify completion', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.IN_PROGRESS,
+        assignedToUserId: 'technician-1',
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await expect(
+        landlord.updateMaintenance(
+          'organisation-1',
+          'user-1',
+          MembershipRole.OWNER,
+          'request-1',
+          { status: MaintenanceStatus.COMPLETED },
+        ),
+      ).rejects.toThrow('A completion report must be submitted before manager verification');
+      expect(tx.maintenanceRequest.update).not.toHaveBeenCalled();
+    });
+
+    it('supports direct manager start and resolution with a recorded final cost', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst
+        .mockResolvedValueOnce({
+          id: 'request-1',
+          status: MaintenanceStatus.SUBMITTED,
+          priority: 'NORMAL',
+          assignedToUserId: null,
+          assignedPersonName: null,
+          assignedPersonPhone: null,
+          shareTechnicianWithTenant: true,
+          managerNote: null,
+          actualCost: null,
+          tenant: null,
+        })
+        .mockResolvedValueOnce({
+          id: 'request-1',
+          status: MaintenanceStatus.IN_PROGRESS,
+          priority: 'NORMAL',
+          assignedToUserId: null,
+          assignedPersonName: null,
+          assignedPersonPhone: null,
+          shareTechnicianWithTenant: true,
+          managerNote: null,
+          actualCost: null,
+          tenant: null,
+        });
+      const { landlord } = serviceFor(tx);
+
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        { status: MaintenanceStatus.IN_PROGRESS },
+      );
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        {
+          status: MaintenanceStatus.COMPLETED,
+          actualCost: '2500',
+          actualCostPayer: 'OWNER_EXPENSE',
+        },
+      );
+
+      const updates = tx.maintenanceRequest.update.mock.calls.map(([input]) => input.data);
+      expect(updates[0].status).toBe(MaintenanceStatus.IN_PROGRESS);
+      expect(updates[1].status).toBe(MaintenanceStatus.COMPLETED);
+      expect(updates[1].actualCost.toString()).toBe('2500');
+      expect(updates[1].actualCostPayer).toBe('OWNER_EXPENSE');
+      expect(tx.maintenanceExpense.create).toHaveBeenCalledOnce();
+    });
+
+    it('allows a manager to resolve an open request directly when recording its final cost', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.SUBMITTED,
+        priority: 'NORMAL',
+        assignedToUserId: null,
+        assignedPersonName: null,
+        assignedPersonPhone: null,
+        shareTechnicianWithTenant: true,
+        managerNote: null,
+        actualCost: null,
+        tenant: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        {
+          status: MaintenanceStatus.COMPLETED,
+          actualCost: '0',
+          actualCostPayer: 'OWNER_EXPENSE',
+        },
+      );
+
+      expect(tx.maintenanceRequest.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: MaintenanceStatus.COMPLETED,
+            actualCost: expect.anything(),
+          }),
+        }),
+      );
+      expect(tx.maintenanceExpense.create).toHaveBeenCalledOnce();
+    });
+
+    it('allows a manager to correct the final cost of an already resolved request', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.COMPLETED,
+        priority: 'NORMAL',
+        actualCost: new Prisma.Decimal('200000'),
+        actualCostPayer: 'OWNER_EXPENSE',
+      });
+      tx.maintenanceExpense.findFirst.mockResolvedValue({ id: 'expense-1' });
+      const { landlord } = serviceFor(tx);
+
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        {
+          status: MaintenanceStatus.COMPLETED,
+          actualCost: '20000',
+          actualCostPayer: 'OWNER_EXPENSE',
+        },
+      );
+
+      const update = tx.maintenanceRequest.update.mock.calls[0][0].data;
+      expect(update.actualCost.toString()).toBe('20000');
+      expect(tx.maintenanceExpense.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'expense-1' },
+          data: expect.objectContaining({ amount: expect.anything() }),
+        }),
+      );
+      const expenseUpdate = tx.maintenanceExpense.update.mock.calls[0][0].data;
+      expect(expenseUpdate.amount.toString()).toBe('20000');
+      expect(tx.maintenanceExpense.create).not.toHaveBeenCalled();
+    });
+
+    it('requires an external worker name, phone, and tenant note before assigning an approved request', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.APPROVED,
+        assignedToUserId: null,
+        assignedPersonName: null,
+        assignedPersonPhone: null,
+        managerNote: null,
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await expect(
+        landlord.updateMaintenance(
+          'organisation-1',
+          'user-1',
+          MembershipRole.OWNER,
+          'request-1',
+          { status: MaintenanceStatus.ASSIGNED, assignedPersonName: 'Alex' },
+        ),
+      ).rejects.toThrow('Enter the worker name, phone number, and a note');
+      expect(tx.maintenanceRequest.update).not.toHaveBeenCalled();
+    });
+
+    it('does not allow a submitted request to skip manager approval before assignment', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.SUBMITTED,
+        assignedToUserId: null,
+        assignedPersonName: null,
+        assignedPersonPhone: null,
+        managerNote: null,
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await expect(
+        landlord.updateMaintenance(
+          'organisation-1',
+          'user-1',
+          MembershipRole.OWNER,
+          'request-1',
+          {
+            status: MaintenanceStatus.ASSIGNED,
+            assignedToUserId: 'technician-1',
+          },
+        ),
+      ).rejects.toThrow('Cannot move a submitted request to assigned');
+      expect(tx.maintenanceRequest.update).not.toHaveBeenCalled();
+    });
+
+    it('requires a reason before rejecting a maintenance request', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.SUBMITTED,
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await expect(
+        landlord.updateMaintenance(
+          'organisation-1',
+          'user-1',
+          MembershipRole.OWNER,
+          'request-1',
+          { status: MaintenanceStatus.REJECTED },
+        ),
+      ).rejects.toThrow('Add a reason before rejecting the maintenance request');
+      expect(tx.maintenanceRequest.update).not.toHaveBeenCalled();
+    });
+
+    it('requires a reason before returning a completion report to in progress', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.COMPLETION_REPORTED,
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await expect(
+        landlord.updateMaintenance(
+          'organisation-1',
+          'user-1',
+          MembershipRole.OWNER,
+          'request-1',
+          { status: MaintenanceStatus.IN_PROGRESS },
+        ),
+      ).rejects.toThrow('Add a reason before returning or reopening this maintenance request');
+      expect(tx.maintenanceRequest.update).not.toHaveBeenCalled();
+    });
+
+    it('assigns an external worker and saves the tenant-facing note', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.APPROVED,
+        assignedToUserId: null,
+        assignedPersonName: null,
+        assignedPersonPhone: null,
+        managerNote: null,
+        actualCost: null,
+        tenant: { legalName: 'Ada Tenant', email: 'ada@example.test' },
+        unit: {
+          unitNumber: 'A-1',
+          property: { name: 'House & Home' },
+        },
+      });
+      tx.maintenanceRequest.update.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.ASSIGNED,
+        category: 'General maintenance',
+        description: 'The kitchen tap is leaking.',
+        priority: 'NORMAL',
+        assignedPersonName: 'Alex Worker',
+        assignedPersonPhone: '+250 788 123 456',
+        managerNote: 'Alex will contact you to arrange a visit.',
+        resolutionNotes: null,
+      });
+      const send = vi.fn().mockResolvedValue(undefined);
+      const { landlord } = serviceFor(tx, { send } as unknown as EmailService);
+
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        {
+          status: MaintenanceStatus.ASSIGNED,
+          assignedPersonName: 'Alex Worker',
+          assignedPersonPhone: '+250 788 123 456',
+          managerNote: 'Alex will contact you to arrange a visit.',
+        },
+      );
+
+      expect(tx.maintenanceRequest.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: MaintenanceStatus.ASSIGNED,
+            assignedPersonName: 'Alex Worker',
+            assignedPersonPhone: '+250 788 123 456',
+            managerNote: 'Alex will contact you to arrange a visit.',
+            activities: {
+              create: expect.objectContaining({
+                action: 'WORKER_ASSIGNED',
+                details: 'Assigned to Alex Worker · +250 788 123 456 — Alex will contact you to arrange a visit.',
+              }),
+            },
+          }),
+        }),
+      );
+      expect(send).toHaveBeenCalledWith(
+        'ada@example.test',
+        expect.stringContaining('General maintenance update: Assigned'),
+        expect.stringContaining('Alex will contact you to arrange a visit.'),
+        expect.stringContaining('Alex Worker'),
+      );
+    });
+
+    it('starts only a scheduled inspection before a report can be submitted', async () => {
+      const tx = makeTransaction();
+      tx.inspection.findFirst.mockResolvedValue({
+        id: 'inspection-1',
+        status: 'SCHEDULED',
+      });
+      const { landlord } = serviceFor(tx);
+
+      await landlord.startInspection(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'inspection-1',
+      );
+
+      expect(tx.inspection.update).toHaveBeenCalledWith({
+        where: { id: 'inspection-1' },
+        data: { status: 'IN_PROGRESS' },
+      });
+    });
+
+    it('records a completed request reopening in maintenance history', async () => {
+      const tx = makeTransaction();
+      tx.maintenanceRequest.findFirst.mockResolvedValue({
+        id: 'request-1',
+        status: MaintenanceStatus.COMPLETED,
+        assignedToUserId: 'technician-1',
+        actualCost: null,
+      });
+      const { landlord } = serviceFor(tx);
+
+      await landlord.updateMaintenance(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'request-1',
+        {
+          status: MaintenanceStatus.IN_PROGRESS,
+          managerNote: 'Tenant reported that the leak is still active.',
+        },
+      );
+
+      expect(tx.maintenanceRequest.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: MaintenanceStatus.IN_PROGRESS,
+            completedAt: null,
+            activities: {
+              create: expect.objectContaining({ action: 'REQUEST_REOPENED' }),
+            },
+          }),
+        }),
+      );
+    });
   });
 
   it('rejects allocations greater than the recorded payment', async () => {
@@ -86,8 +858,48 @@ describe('LandlordService payment ledger', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
-  it('scopes rent charges to the organisation tenant and applies partial allocations', async () => {
+  it('rejects payments with no selected rent month', async () => {
+    const { landlord, prisma } = serviceFor(tx);
+    await expect(
+      landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+        tenantId: 'tenant-1',
+        amount: '50.00',
+        method: PaymentMethod.CASH,
+        receivedAt: new Date().toISOString(),
+        allocations: [],
+      }),
+    ).rejects.toThrow('Select a rent charge or record the payment for a selected rent month');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('requires an active lease covering the month when creating a rent charge', async () => {
+    const tx = makeTransaction();
+    tx.lease.findFirst.mockResolvedValue(null);
     const { landlord } = serviceFor(tx);
+
+    await expect(
+      landlord.createCharge('organisation-1', 'user-1', MembershipRole.OWNER, {
+        tenancyId: 'tenancy-1',
+        period: '2026-10',
+        dueDate: '2026-10-05',
+        amount: '500.00',
+      }),
+    ).rejects.toThrow('An active lease covering the selected rent month is required');
+    expect(tx.lease.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          tenancyId: 'tenancy-1',
+          status: 'ACTIVE',
+          startDate: { lte: new Date('2026-10-31T00:00:00.000Z') },
+          endDate: { gte: new Date('2026-10-01T00:00:00.000Z') },
+        }),
+      }),
+    );
+    expect(tx.rentCharge.create).not.toHaveBeenCalled();
+  });
+
+  it('scopes rent charges to the organisation tenant and applies partial allocations', async () => {
+    const { landlord, prisma } = serviceFor(tx);
     await landlord.createPayment(
       'organisation-1',
       'user-1',
@@ -125,34 +937,467 @@ describe('LandlordService payment ledger', () => {
         data: expect.objectContaining({ note: 'November 2026 rent' }),
       }),
     );
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
   });
 
-  it('rejects FIFO allocations that skip an older unpaid charge', async () => {
-    const tx = Object.assign(makeTransaction(), {
-      tenancy: {
-        findFirst: vi.fn().mockResolvedValue({ id: 'tenancy-1' }),
+  it('applies a period-based payment only to the selected month charge', async () => {
+    const tx = makeTransaction();
+    tx.rentCharge.findUnique.mockResolvedValue({
+      id: 'charge-selected-month',
+      tenancyId: 'tenancy-1',
+      balance: new Prisma.Decimal('100.00'),
+      dueDate: futureDate,
+      status: 'PENDING',
+    });
+    const { landlord } = serviceFor(tx);
+
+    await landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      allocationStrategy: 'PERIOD',
+      rentPeriod: '2026-10',
+      amount: '60.00',
+      method: PaymentMethod.CASH,
+      receivedAt: new Date().toISOString(),
+      allocations: [],
+    });
+
+    expect(tx.rentCharge.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenancyId_period: { tenancyId: 'tenancy-1', period: '2026-10' } },
+      }),
+    );
+    expect(tx.rentCharge.findMany).not.toHaveBeenCalled();
+    expect(tx.paymentAllocation.create).toHaveBeenCalledWith({
+      data: {
+        paymentId: 'payment-1',
+        rentChargeId: 'charge-selected-month',
+        allocatedAmount: new Prisma.Decimal('60.00'),
       },
     });
-    const dueDate = new Date('2026-01-01T00:00:00.000Z');
-    tx.rentCharge.findMany
-      .mockResolvedValueOnce([
-        {
-          id: 'charge-2',
+    expect(tx.rentCharge.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'charge-selected-month' },
+        data: expect.objectContaining({
+          balance: new Prisma.Decimal('40.00'),
+          status: 'PARTIALLY_PAID',
+        }),
+      }),
+    );
+  });
+
+  it('records a tenant report and confirms it in the same transaction', async () => {
+    const tx = makeTransaction();
+    tx.rentCharge.findUnique.mockResolvedValue({
+      id: 'charge-selected-month',
+      tenancyId: 'tenancy-1',
+      balance: new Prisma.Decimal('100.00'),
+      dueDate: futureDate,
+      status: 'PENDING',
+    });
+    tx.tenantPaymentReport.findFirst.mockResolvedValue({
+      id: 'report-1',
+      amount: new Prisma.Decimal('100.00'),
+      receivedAt: new Date('2026-10-10T10:00:00.000Z'),
+      rentPeriod: '2026-10',
+      method: PaymentMethod.CASH,
+      reference: 'tenant-ref',
+      proofFileId: 'proof-1',
+      tenant: { legalName: 'Tenant One', email: 'tenant@example.com' },
+      tenancy: {
+        rentalSpaceLabel: null,
+        unit: { unitNumber: 'A1' },
+        property: {
+          name: 'Maple Apartments',
+          organisation: { currency: 'RWF' },
+        },
+      },
+    });
+    const send = vi.fn().mockResolvedValue(undefined);
+    const { landlord } = serviceFor(tx, { send } as unknown as EmailService);
+
+    const result = await landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      tenantPaymentReportId: 'report-1',
+      allocationStrategy: 'PERIOD',
+      rentPeriod: '2026-10',
+      amount: '100.00',
+      method: PaymentMethod.CASH,
+      reference: 'tenant-ref',
+      receivedAt: '2026-10-10T00:00:00.000Z',
+      allocations: [],
+    });
+
+    expect(result.tenantNotified).toBe(true);
+    expect(send).toHaveBeenCalledWith(
+      'tenant@example.com',
+      expect.stringContaining('Payment report confirmed'),
+      expect.stringContaining('confirmed by the property manager'),
+      expect.stringContaining('Open Tenant Portal'),
+    );
+    expect(tx.payment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ proofFileId: 'proof-1' }),
+      }),
+    );
+    expect(tx.tenantPaymentReport.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'report-1', status: 'PENDING' },
+        data: expect.objectContaining({
+          status: 'CONFIRMED',
+          reviewedByUserId: 'user-1',
+        }),
+      }),
+    );
+    expect(tx.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: 'tenant_payment_report.confirmed',
+          entityId: 'report-1',
+        }),
+      }),
+    );
+  });
+
+  it('rejects changed payment details for a selected tenant report', async () => {
+    const tx = makeTransaction();
+    tx.tenantPaymentReport.findFirst.mockResolvedValue({
+      id: 'report-1',
+      amount: new Prisma.Decimal('100.00'),
+      receivedAt: new Date('2026-10-10T10:00:00.000Z'),
+      rentPeriod: '2026-10',
+      method: PaymentMethod.CASH,
+      reference: 'tenant-ref',
+      proofFileId: null,
+    });
+    const { landlord } = serviceFor(tx);
+
+    await expect(
+      landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+        tenantId: 'tenant-1',
+        tenancyId: 'tenancy-1',
+        tenantPaymentReportId: 'report-1',
+        allocationStrategy: 'PERIOD',
+        rentPeriod: '2026-10',
+        amount: '90.00',
+        method: PaymentMethod.CASH,
+        reference: 'tenant-ref',
+        receivedAt: '2026-10-10T00:00:00.000Z',
+        allocations: [],
+      }),
+    ).rejects.toThrow('Payment details must match the selected tenant report');
+    expect(tx.payment.create).not.toHaveBeenCalled();
+    expect(tx.tenantPaymentReport.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('emails the tenant the rejection reason after rejecting their payment report', async () => {
+    const tx = makeTransaction();
+    tx.tenantPaymentReport.findFirst.mockResolvedValue({
+      id: 'report-1',
+      status: 'PENDING',
+    });
+    tx.tenantPaymentReport.update.mockResolvedValue({
+      id: 'report-1',
+      rentPeriod: '2026-11',
+      amount: new Prisma.Decimal('100.00'),
+      receivedAt: new Date('2026-11-10T10:00:00.000Z'),
+      method: PaymentMethod.BANK_TRANSFER,
+      reference: null,
+      tenant: {
+        id: 'tenant-1',
+        legalName: 'Tenant One',
+        email: 'tenant@example.com',
+      },
+      tenancy: {
+        id: 'tenancy-1',
+        rentalSpaceLabel: null,
+        property: {
+          name: 'Maple Apartments',
+          organisation: { currency: 'RWF' },
+        },
+        unit: {
+          unitNumber: 'A1',
+        },
+      },
+      proofFile: null,
+    });
+    const send = vi.fn().mockResolvedValue(undefined);
+    const { landlord } = serviceFor(tx, { send } as unknown as EmailService);
+
+    const result = await landlord.reviewTenantPaymentReport(
+      'organisation-1',
+      'user-1',
+      MembershipRole.OWNER,
+      'report-1',
+      { status: 'REJECTED', managerNote: 'Please upload a readable receipt.' },
+    );
+
+    expect(tx.tenantPaymentReport.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'REJECTED',
+          managerNote: 'Please upload a readable receipt.',
+        }),
+      }),
+    );
+    expect(send).toHaveBeenCalledWith(
+      'tenant@example.com',
+      expect.stringContaining('Update needed: payment report'),
+      expect.stringContaining("Manager's reason: Please upload a readable receipt."),
+      expect.stringContaining('Please upload a readable receipt.'),
+    );
+    expect(result.tenantNotified).toBe(true);
+    expect(result.report.tenant).toEqual({ id: 'tenant-1', legalName: 'Tenant One' });
+  });
+
+  it('requires a rejection reason before updating the report', async () => {
+    const tx = makeTransaction();
+    const { landlord, prisma } = serviceFor(tx);
+
+    await expect(
+      landlord.reviewTenantPaymentReport(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'report-1',
+        { status: 'REJECTED', managerNote: '   ' },
+      ),
+    ).rejects.toThrow('Provide a reason when rejecting a tenant payment report');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('creates a selected-month charge only when an active lease covers the month', async () => {
+    const tx = makeTransaction();
+    tx.lease.findFirst.mockResolvedValue({
+      rentAmount: new Prisma.Decimal('500.00'),
+      startDate: new Date('2026-10-05T00:00:00.000Z'),
+    });
+    const { landlord } = serviceFor(tx);
+
+    await landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      allocationStrategy: 'PERIOD',
+      rentPeriod: '2026-10',
+      amount: '500.00',
+      method: PaymentMethod.CASH,
+      receivedAt: new Date().toISOString(),
+      allocations: [],
+    });
+
+    expect(tx.lease.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
           tenancyId: 'tenancy-1',
-          balance: new Prisma.Decimal('100'),
-          dueDate,
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          id: 'charge-1',
-          balance: new Prisma.Decimal('50'),
-        },
-        {
-          id: 'charge-2',
-          balance: new Prisma.Decimal('100'),
-        },
-      ]);
+          status: 'ACTIVE',
+          startDate: { lte: new Date('2026-10-31T00:00:00.000Z') },
+          endDate: { gte: new Date('2026-10-01T00:00:00.000Z') },
+        }),
+      }),
+    );
+    expect(tx.rentCharge.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenancyId: 'tenancy-1',
+          period: '2026-10',
+          dueDate: new Date('2026-10-05T00:00:00.000Z'),
+          amount: new Prisma.Decimal('500.00'),
+          balance: new Prisma.Decimal('500.00'),
+        }),
+      }),
+    );
+    expect(tx.paymentAllocation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          rentChargeId: 'charge-period',
+          allocatedAmount: new Prisma.Decimal('500.00'),
+        }),
+      }),
+    );
+  });
+
+  it('rejects a missing selected-month charge when no active lease covers it', async () => {
+    const tx = makeTransaction();
+    tx.lease.findFirst.mockResolvedValue(null);
+    const { landlord } = serviceFor(tx);
+
+    await expect(
+      landlord.createPayment('organisation-1', 'user-1', MembershipRole.OWNER, {
+        tenantId: 'tenant-1',
+        tenancyId: 'tenancy-1',
+        allocationStrategy: 'PERIOD',
+        rentPeriod: '2026-10',
+        amount: '500.00',
+        method: PaymentMethod.CASH,
+        receivedAt: new Date().toISOString(),
+        allocations: [],
+      }),
+    ).rejects.toThrow('an active lease covering the month is required');
+    expect(tx.payment.create).not.toHaveBeenCalled();
+    expect(tx.rentCharge.create).not.toHaveBeenCalled();
+  });
+
+  it('explicitly applies an existing receipt balance to the selected rent month', async () => {
+    const tx = makeTransaction();
+    tx.payment.findFirst.mockResolvedValue({
+      id: 'payment-1',
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      amount: new Prisma.Decimal('500.00'),
+      reversedAt: null,
+      allocations: [],
+    });
+    tx.rentCharge.findUnique.mockResolvedValue({
+      id: 'charge-october',
+      balance: new Prisma.Decimal('500.00'),
+      dueDate: futureDate,
+      status: 'PENDING',
+    });
+    const { landlord } = serviceFor(tx);
+
+    await landlord.reconcilePayment(
+      'organisation-1',
+      'user-1',
+      MembershipRole.OWNER,
+      'payment-1',
+      { tenancyId: 'tenancy-1', rentPeriod: '2026-10' },
+    );
+
+    expect(tx.paymentAllocation.create).toHaveBeenCalledWith({
+      data: {
+        paymentId: 'payment-1',
+        rentChargeId: 'charge-october',
+        allocatedAmount: new Prisma.Decimal('500.00'),
+      },
+    });
+    expect(tx.rentCharge.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'charge-october' },
+        data: expect.objectContaining({
+          balance: new Prisma.Decimal('0'),
+          status: 'PAID',
+        }),
+      }),
+    );
+    expect(tx.payment.update).not.toHaveBeenCalled();
+    expect(tx.payment.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not reconcile an existing allocation into a different rent month', async () => {
+    const tx = makeTransaction();
+    tx.payment.findFirst.mockResolvedValue({
+      id: 'payment-1',
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      amount: new Prisma.Decimal('500.00'),
+      reversedAt: null,
+      allocations: [{
+        allocatedAmount: new Prisma.Decimal('100.00'),
+        rentCharge: { tenancyId: 'tenancy-1', period: '2026-09' },
+      }],
+    });
+    const { landlord } = serviceFor(tx);
+
+    await expect(
+      landlord.reconcilePayment(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'payment-1',
+        { tenancyId: 'tenancy-1', rentPeriod: '2026-10' },
+      ),
+    ).rejects.toThrow('A payment cannot be reconciled across different tenancies or rent months');
+    expect(tx.rentCharge.findUnique).not.toHaveBeenCalled();
+    expect(tx.paymentAllocation.create).not.toHaveBeenCalled();
+  });
+
+  it('creates a charge during reconciliation only when an active lease covers the month', async () => {
+    const tx = makeTransaction();
+    tx.payment.findFirst.mockResolvedValue({
+      id: 'payment-1',
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      amount: new Prisma.Decimal('500.00'),
+      reversedAt: null,
+      allocations: [],
+    });
+    tx.lease.findFirst.mockResolvedValue({
+      rentAmount: new Prisma.Decimal('500.00'),
+      startDate: new Date('2026-10-05T00:00:00.000Z'),
+    });
+    const { landlord } = serviceFor(tx);
+
+    await landlord.reconcilePayment(
+      'organisation-1',
+      'user-1',
+      MembershipRole.OWNER,
+      'payment-1',
+      { tenancyId: 'tenancy-1', rentPeriod: '2026-10' },
+    );
+
+    expect(tx.rentCharge.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenancyId: 'tenancy-1',
+          period: '2026-10',
+          dueDate: new Date('2026-10-05T00:00:00.000Z'),
+        }),
+      }),
+    );
+    expect(tx.payment.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not reconcile or create a missing charge without an active lease', async () => {
+    const tx = makeTransaction();
+    tx.payment.findFirst.mockResolvedValue({
+      id: 'payment-1',
+      tenantId: 'tenant-1',
+      tenancyId: 'tenancy-1',
+      amount: new Prisma.Decimal('500.00'),
+      reversedAt: null,
+      allocations: [],
+    });
+    tx.lease.findFirst.mockResolvedValue(null);
+    const { landlord } = serviceFor(tx);
+
+    await expect(
+      landlord.reconcilePayment(
+        'organisation-1',
+        'user-1',
+        MembershipRole.OWNER,
+        'payment-1',
+        { tenancyId: 'tenancy-1', rentPeriod: '2026-10' },
+      ),
+    ).rejects.toThrow('an active lease covering the month is required');
+    expect(tx.paymentAllocation.create).not.toHaveBeenCalled();
+    expect(tx.rentCharge.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects payment allocations that span multiple rent months', async () => {
+    const tx = makeTransaction();
+    tx.rentCharge.findMany.mockResolvedValue([
+      {
+        id: 'charge-1',
+        tenancyId: 'tenancy-1',
+        period: '2026-10',
+        balance: new Prisma.Decimal('50'),
+        dueDate: futureDate,
+        status: 'PENDING',
+      },
+      {
+        id: 'charge-2',
+        tenancyId: 'tenancy-1',
+        period: '2026-11',
+        balance: new Prisma.Decimal('100'),
+        dueDate: futureDate,
+        status: 'PENDING',
+      },
+    ]);
     const { landlord } = serviceFor(tx);
 
     await expect(
@@ -162,15 +1407,16 @@ describe('LandlordService payment ledger', () => {
         MembershipRole.OWNER,
         {
           tenantId: 'tenant-1',
-          tenancyId: 'tenancy-1',
-          allocationStrategy: 'FIFO',
-          amount: '50',
+          amount: '100',
           method: PaymentMethod.CASH,
           receivedAt: new Date().toISOString(),
-          allocations: [{ rentChargeId: 'charge-2', amount: '50' }],
+          allocations: [
+            { rentChargeId: 'charge-1', amount: '50' },
+            { rentChargeId: 'charge-2', amount: '50' },
+          ],
         },
       ),
-    ).rejects.toThrow('Payments must be allocated to outstanding charges oldest first');
+    ).rejects.toThrow('A rent payment can only be allocated to one rent month');
     expect(tx.payment.create).not.toHaveBeenCalled();
   });
 
@@ -522,13 +1768,13 @@ describe('LandlordService team invitations', () => {
 });
 
 describe('LandlordService property photos', () => {
-  it('creates a property and its initial units in one quota-checked transaction', async () => {
+  it('creates a property and initial units when subscription enforcement is disabled', async () => {
     const transaction = {
       subscription: {
         findUnique: vi.fn().mockResolvedValue({ id: 'subscription-1' }),
         findUniqueOrThrow: vi.fn().mockResolvedValue({
-          status: SubscriptionStatus.ACTIVE,
-          plan: { unitLimit: 5 },
+          status: SubscriptionStatus.EXPIRED,
+          plan: { unitLimit: 0 },
         }),
       },
       unit: {
@@ -575,6 +1821,8 @@ describe('LandlordService property photos', () => {
     );
 
     expect(result.units).toEqual([{ id: 'unit-1' }]);
+    expect(transaction.subscription.findUnique).not.toHaveBeenCalled();
+    expect(transaction.unit.count).not.toHaveBeenCalled();
     expect(transaction.property.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ status: PropertyStatus.INACTIVE }),
     });

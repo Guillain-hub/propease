@@ -27,8 +27,12 @@ import {
   DepositTransactionInput,
   ExpenseInput,
   FileEvidenceInput,
+  CreateInspectionMaintenanceInput,
   InspectionInput,
   InspectionMediaInput,
+  InspectionScheduleInput,
+  InspectionReportInput,
+  InspectionReviewInput,
   LeaseDocumentInput,
   LeaseInput,
   LeaseStatusInput,
@@ -38,6 +42,7 @@ import {
   NoticeInput,
   OrganisationSettingsInput,
   PaymentInput,
+  PaymentReconciliationInput,
   PropertyOwnerInput,
   PropertyOwnerUpdateInput,
   PropertyInput,
@@ -53,7 +58,9 @@ import {
   UnitUpdateInput,
   UtilityInput,
 } from './dto/landlord.dto.js';
+import { TenantPaymentReportReviewInput } from './dto/tenant-portal.dto.js';
 import {
+  CreateTenantLeaseAmendmentInput,
   CreateTenantLeaseOnboardingInput,
   ResendTenantLeaseOnboardingInput,
   TenantLeaseReviewInput,
@@ -326,6 +333,21 @@ export class LandlordController {
     return this.landlord.createTenancy(organisationId, user.sub, actorRole(request), input);
   }
 
+  @Post('tenancies/:tenancyId/maintenance-access')
+  sendTenantMaintenanceAccess(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('tenancyId', ParseUUIDPipe) tenancyId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+  ) {
+    return this.landlord.sendTenantMaintenanceAccess(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      tenancyId,
+    );
+  }
+
   @Patch('tenancies/:tenancyId/move-out')
   moveOut(
     @Param('organisationId', ParseUUIDPipe) organisationId: string,
@@ -406,6 +428,23 @@ export class LandlordController {
       type: 'application/pdf',
       disposition: 'inline; filename="lease-agreement-preview.pdf"',
     });
+  }
+
+  @Post('leases/:leaseId/amendments')
+  createTenantLeaseAmendment(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('leaseId', ParseUUIDPipe) leaseId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: CreateTenantLeaseAmendmentInput,
+  ) {
+    return this.leaseOnboarding.createAmendment(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      leaseId,
+      input,
+    );
   }
 
   @Post('leases/:leaseId/tenant-lease-onboardings/resend')
@@ -518,6 +557,40 @@ export class LandlordController {
     return this.landlord.createInspection(organisationId, user.sub, actorRole(request), input);
   }
 
+  @Patch('inspections/:inspectionId/schedule')
+  scheduleInspection(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('inspectionId', ParseUUIDPipe) inspectionId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: InspectionScheduleInput,
+  ) {
+    return this.landlord.scheduleInspection(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      inspectionId,
+      input,
+    );
+  }
+
+  @Patch('inspections/:inspectionId/draft')
+  saveInspectionDraft(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('inspectionId', ParseUUIDPipe) inspectionId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: InspectionReportInput,
+  ) {
+    return this.landlord.saveInspectionDraft(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      inspectionId,
+      input,
+    );
+  }
+
   @Post('inspections/:inspectionId/media')
   attachInspectionMedia(
     @Param('organisationId', ParseUUIDPipe) organisationId: string,
@@ -531,6 +604,72 @@ export class LandlordController {
       user.sub,
       actorRole(request),
       inspectionId,
+      input,
+    );
+  }
+
+  @Patch('inspections/:inspectionId/report')
+  submitInspectionReport(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('inspectionId', ParseUUIDPipe) inspectionId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: InspectionReportInput,
+  ) {
+    return this.landlord.submitInspectionReport(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      inspectionId,
+      input,
+    );
+  }
+
+  @Post('inspections/:inspectionId/start')
+  startInspection(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('inspectionId', ParseUUIDPipe) inspectionId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+  ) {
+    return this.landlord.startInspection(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      inspectionId,
+    );
+  }
+
+  @Patch('inspections/:inspectionId/review')
+  reviewInspection(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('inspectionId', ParseUUIDPipe) inspectionId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: InspectionReviewInput,
+  ) {
+    return this.landlord.reviewInspection(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      inspectionId,
+      input,
+    );
+  }
+
+  @Post('inspection-items/:itemId/maintenance')
+  createMaintenanceFromInspectionItem(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: CreateInspectionMaintenanceInput,
+  ) {
+    return this.landlord.createMaintenanceFromInspectionItem(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      itemId,
       input,
     );
   }
@@ -580,6 +719,36 @@ export class LandlordController {
     return this.landlord.listPayments(organisationId, actorRole(request), user.sub);
   }
 
+  @Get('rent/payment-reports')
+  listTenantPaymentReports(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+  ) {
+    return this.landlord.listTenantPaymentReports(
+      organisationId,
+      actorRole(request),
+      user.sub,
+    );
+  }
+
+  @Patch('rent/payment-reports/:reportId')
+  reviewTenantPaymentReport(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('reportId', ParseUUIDPipe) reportId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: TenantPaymentReportReviewInput,
+  ) {
+    return this.landlord.reviewTenantPaymentReport(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      reportId,
+      input,
+    );
+  }
+
   @Post('rent/payments')
   createPayment(
     @Param('organisationId', ParseUUIDPipe) organisationId: string,
@@ -588,6 +757,23 @@ export class LandlordController {
     @Body() input: PaymentInput,
   ) {
     return this.landlord.createPayment(organisationId, user.sub, actorRole(request), input);
+  }
+
+  @Post('rent/payments/:paymentId/reconcile')
+  reconcilePayment(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Param('paymentId', ParseUUIDPipe) paymentId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+    @Body() input: PaymentReconciliationInput,
+  ) {
+    return this.landlord.reconcilePayment(
+      organisationId,
+      user.sub,
+      actorRole(request),
+      paymentId,
+      input,
+    );
   }
 
   @Post('rent/payments/:paymentId/reverse')
@@ -948,8 +1134,11 @@ export class LandlordController {
   }
 
   @Get('settings')
-  getSettings(@Param('organisationId', ParseUUIDPipe) organisationId: string) {
-    return this.landlord.getSettings(organisationId);
+  getSettings(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @Req() request: Request,
+  ) {
+    return this.landlord.getSettings(organisationId, actorRole(request));
   }
 
   @Patch('settings')

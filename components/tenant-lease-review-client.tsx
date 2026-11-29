@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertCircle, CheckCircle2, FileText, LoaderCircle, Send } from "lucide-react";
+import { AlertCircle, CheckCircle2, LoaderCircle, Send } from "lucide-react";
+import { TenantLeaseDocument } from "@/components/tenant-lease-document";
 
 type JsonRecord = Record<string, unknown>;
 type TenantResponse = "ACCEPTED" | "CHANGES_REQUESTED" | "DECLINED";
@@ -18,6 +19,9 @@ type LeaseReview = {
 };
 
 const apiBaseUrl = (process.env.NEXT_PUBLIC_API_URL ?? "/api/v1").replace(/\/+$/, "");
+const leaseDocumentApiBaseUrl = (
+  process.env.NEXT_PUBLIC_LEASE_DOCUMENT_API_BASE_URL || apiBaseUrl
+).replace(/\/+$/, "");
 
 function isRecord(value: unknown): value is JsonRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -151,39 +155,95 @@ export function TenantLeaseReviewClient({ token }: { token: string }) {
 
   const agreement = review?.agreement ?? {};
   const tenant = isRecord(agreement.tenant) ? agreement.tenant : {};
-  const property = isRecord(agreement.property) ? agreement.property : {};
-  const rentalSpace = isRecord(agreement.rentalSpace) ? agreement.rentalSpace : {};
-  const lease = isRecord(agreement.lease) ? agreement.lease : {};
-  const tenancy = isRecord(agreement.tenancy) ? agreement.tenancy : {};
-  const terms = isRecord(lease.terms) ? lease.terms : {};
+  const tenantLegalName = text(tenant.legalName, "").trim();
+  const signatureNameMatches = Boolean(tenantLegalName)
+    && signatureName.trim().toLocaleLowerCase() === tenantLegalName.toLocaleLowerCase();
+  const signatureGuidance = !tenantLegalName
+    ? "We couldn't verify the legal name on this lease. Contact your property manager."
+    : !signatureName.trim()
+      ? `Enter “${tenantLegalName}” as your legal signature.`
+      : !signatureNameMatches
+        ? `The entered name doesn't match. Use “${tenantLegalName}” exactly.`
+        : !signatureConsent
+          ? "Check the box to confirm your electronic signature."
+          : "Your name and consent are ready to submit.";
   const reviewed = Boolean(review?.responseAt || review?.response);
   const reviewable = review?.status === "PENDING_TENANT_REVIEW" && !reviewed;
   const documentUrl = token
-    ? `${apiBaseUrl}/tenant-lease-reviews/${encodeURIComponent(token)}/document`
+    ? `${leaseDocumentApiBaseUrl}/tenant-lease-reviews/${encodeURIComponent(token)}/document`
     : "";
 
   return (
     <section className="tenant-review-page">
-      <div className="tenant-review-card">
-        <div className="tenant-review-brand">PROPEASE <span>LEASE REVIEW</span></div>
-        {loading ? (
+      {loading ? (
+        <div className="tenant-review-card">
+          <div className="tenant-review-brand">PROPEASE <span>LEASE REVIEW</span></div>
           <div className="tenant-review-state" role="status">
             <LoaderCircle className="tenant-review-spinner" size={24} />
             <p>Loading your lease agreement…</p>
           </div>
-        ) : error && !review ? (
+        </div>
+      ) : error && !review ? (
+        <div className="tenant-review-card">
+          <div className="tenant-review-brand">PROPEASE <span>LEASE REVIEW</span></div>
           <div className="tenant-review-state is-error" role="alert">
             <AlertCircle size={25} />
             <h1>Unable to open this lease</h1>
             <p>{error}</p>
           </div>
-        ) : review ? (
-          <>
+        </div>
+      ) : review ? (
+        <>
+          <div className="tenant-review-review-header">
+            <div className="tenant-review-review-brand-row">
+              <div className="tenant-review-brand">PROPEASE <span>LEASE REVIEW</span></div>
+              <span className="tenant-review-secure-label">Secure tenant review</span>
+            </div>
             <header className="tenant-review-header">
-              <span className="tenant-review-eyebrow">AGREEMENT VERSION {review.agreementVersion}</span>
-              <h1>Review your lease</h1>
-              <p>Please review the agreement details below before responding.</p>
+              <div>
+                <span className="tenant-review-eyebrow">AGREEMENT VERSION {review.agreementVersion}</span>
+                <h1>Review your lease</h1>
+              </div>
+              <p>Read the agreement, then sign or request changes from your property manager.</p>
             </header>
+          </div>
+
+          <section className="tenant-review-document-section" aria-label="Lease agreement document">
+            <div className="tenant-review-document-heading">
+              <div>
+                <h2>Lease agreement</h2>
+                <p>Full document · Version {review.agreementVersion}</p>
+              </div>
+              <span>{reviewable ? "Awaiting your response" : "Review record"}</span>
+            </div>
+            <TenantLeaseDocument src={documentUrl} />
+          </section>
+
+          <div className="tenant-review-card tenant-review-response-card">
+            <div className="tenant-review-response-card-header">
+              <div>
+                <span className="tenant-review-eyebrow">LEASE RESPONSE</span>
+                <h2>
+                  {review.response
+                    ? "Response recorded"
+                    : requestingChanges
+                      ? "Request a change"
+                      : "Respond to this lease"}
+                </h2>
+                <p>
+                  {review.response
+                    ? "Your property manager has been notified."
+                    : requestingChanges
+                      ? "Describe what you would like changed in the agreement."
+                      : "Confirm your legal name, then accept the lease or request a change."}
+                </p>
+              </div>
+              {review.expiresAt && (
+                <span className="tenant-review-expiry-badge">
+                  Link expires {formatDate(review.expiresAt)}
+                </span>
+              )}
+            </div>
 
             {review.response && (
               <div className="tenant-review-response" role="status">
@@ -192,59 +252,20 @@ export function TenantLeaseReviewClient({ token }: { token: string }) {
               </div>
             )}
 
-            <section className="tenant-review-section" aria-labelledby="tenant-review-property">
-              <h2 id="tenant-review-property">Property and tenant</h2>
-              <dl className="tenant-review-details">
-                <div><dt>Property</dt><dd>{text(property.name)}</dd></div>
-                <div><dt>Address</dt><dd>{text(property.address)}</dd></div>
-                <div><dt>Rental space</dt><dd>{text(rentalSpace.label, "Entire property")}</dd></div>
-                <div><dt>Tenant</dt><dd>{text(tenant.legalName)}</dd></div>
-                <div><dt>Email</dt><dd>{text(tenant.email)}</dd></div>
-                <div><dt>Phone</dt><dd>{text(tenant.phone)}</dd></div>
-                <div><dt>Emergency contact</dt><dd>{text(tenant.emergencyContactName)}</dd></div>
-                <div><dt>Emergency contact phone</dt><dd>{text(tenant.emergencyContactPhone)}</dd></div>
-              </dl>
-            </section>
-
-            <section className="tenant-review-section" aria-labelledby="tenant-review-terms">
-              <h2 id="tenant-review-terms">Lease terms</h2>
-              <dl className="tenant-review-details">
-                <div><dt>Lease period</dt><dd>{formatDate(lease.startDate)} – {formatDate(lease.endDate)}</dd></div>
-                <div><dt>Move-in date</dt><dd>{formatDate(tenancy.moveInDate)}</dd></div>
-                <div><dt>Rent</dt><dd>{text(lease.rentAmount)}</dd></div>
-                <div><dt>Security deposit</dt><dd>{text(lease.depositAmount)}</dd></div>
-                <div><dt>Payment frequency</dt><dd>{text(lease.paymentFrequency)}</dd></div>
-                <div><dt>Rent due day</dt><dd>{text(lease.dueDay)}</dd></div>
-              </dl>
-              {Object.keys(terms).length > 0 && (
-                <div className="tenant-review-additional-terms">
-                  <h3>Additional terms</h3>
-                  <pre>{JSON.stringify(terms, null, 2)}</pre>
-                </div>
-              )}
-            </section>
-
-            <a className="tenant-review-document" href={documentUrl} target="_blank" rel="noopener noreferrer">
-              <FileText size={17} />
-              View lease document
-            </a>
-            <div className="tenant-review-document-preview">
-              <iframe title="Full lease agreement" src={documentUrl} />
-            </div>
-
-            {review.expiresAt && (
-              <p className="tenant-review-expiry">This secure review link expires {formatDate(review.expiresAt)}.</p>
-            )}
-
             {reviewable && !requestingChanges && (
-              <div className="tenant-review-actions">
-                <form className="tenant-review-signature-form" onSubmit={(event) => respond("ACCEPTED", event)}>
+              <>
+                <form
+                  id="tenant-review-signature-form"
+                  className="tenant-review-signature-form"
+                  onSubmit={(event) => respond("ACCEPTED", event)}
+                >
                   <label htmlFor="tenant-lease-signature-name">Type your full legal name to sign</label>
                   <input
                     id="tenant-lease-signature-name"
                     required
                     maxLength={180}
                     autoComplete="name"
+                    aria-describedby="tenant-review-signature-guidance"
                     value={signatureName}
                     onChange={(event) => setSignatureName(event.target.value)}
                   />
@@ -253,26 +274,38 @@ export function TenantLeaseReviewClient({ token }: { token: string }) {
                       type="checkbox"
                       required
                       checked={signatureConsent}
+                      aria-describedby="tenant-review-signature-guidance"
                       onChange={(event) => setSignatureConsent(event.target.checked)}
                     />
                     <span>I intend my typed name to be my electronic signature and agree to this lease.</span>
                   </label>
+                  <p
+                    id="tenant-review-signature-guidance"
+                    className="tenant-review-signature-guidance"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {signatureGuidance}
+                  </p>
+                </form>
+                <div className="tenant-review-response-actions">
                   <button
                     type="submit"
+                    form="tenant-review-signature-form"
                     className="tenant-review-accept"
-                    disabled={submitting || signatureName.trim().toLocaleLowerCase() !== text(tenant.legalName, "").trim().toLocaleLowerCase() || !signatureConsent}
+                    disabled={submitting || !signatureNameMatches || !signatureConsent}
                   >
                     {submitting ? <LoaderCircle className="tenant-review-spinner" size={16} /> : null}
                     Sign and accept lease
                   </button>
-                </form>
-                <button type="button" className="tenant-review-secondary" disabled={submitting} onClick={() => setRequestingChanges(true)}>
-                  Request changes
-                </button>
-                <button type="button" className="tenant-review-decline" disabled={submitting} onClick={() => respond("DECLINED")}>
-                  Decline
-                </button>
-              </div>
+                  <button type="button" className="tenant-review-secondary" disabled={submitting} onClick={() => setRequestingChanges(true)}>
+                    Request changes
+                  </button>
+                  <button type="button" className="tenant-review-decline" disabled={submitting} onClick={() => respond("DECLINED")}>
+                    Decline
+                  </button>
+                </div>
+              </>
             )}
 
             {reviewable && requestingChanges && (
@@ -286,7 +319,7 @@ export function TenantLeaseReviewClient({ token }: { token: string }) {
                   onChange={(event) => setMessage(event.target.value)}
                   rows={4}
                 />
-                <div className="tenant-review-actions">
+                <div className="tenant-review-response-actions">
                   <button type="submit" className="tenant-review-accept" disabled={submitting || !message.trim()}>
                     {submitting ? <LoaderCircle className="tenant-review-spinner" size={16} /> : <Send size={15} />}
                     Submit request
@@ -312,9 +345,9 @@ export function TenantLeaseReviewClient({ token }: { token: string }) {
                   : "Your property manager has been notified of your response."
                 : "Signing records your electronic acceptance of this agreement. No rent or deposit payment is made through this page."}
             </p>
-          </>
-        ) : null}
-      </div>
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }

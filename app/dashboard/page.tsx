@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useRouter } from "next/navigation";
+import { usePathname, useParams, useRouter } from "next/navigation";
 import {
   BarChart3,
   Bell,
@@ -11,7 +11,6 @@ import {
   Check,
   Clock3,
   CircleDollarSign,
-  ClipboardCheck,
   CreditCard,
   Droplets,
   FileText,
@@ -19,11 +18,9 @@ import {
   LayoutDashboard,
   Menu,
   Plus,
-  Search,
   Receipt,
   Settings,
   Sparkles,
-  Users,
   UsersRound,
   Wrench,
   X,
@@ -56,7 +53,6 @@ type Property = {
   status: string;
   _count: { units: number };
 };
-type TenantSearchRecord = { id: string; legalName: string; phone?: string | null; email?: string | null };
 type PortfolioSummary = {
   properties: number;
   units: number;
@@ -123,6 +119,9 @@ type SectionName =
   | "Settings";
 type DashboardSection =
   | "Properties"
+  | "Inspections"
+  | "Rent & Deposits"
+  | "Payments"
   | "Team"
   | "Reports"
   | "Subscription"
@@ -131,30 +130,45 @@ type DashboardSection =
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
 ).replace(/\/+$/, "");
+const inFlightJsonRequests = new Map<string, Promise<unknown>>();
 
 const navigation: { label: DashboardSection; icon: LucideIcon }[] = [
   { label: "Properties", icon: Building2 },
   { label: "Team", icon: UsersRound },
+  { label: "Payments", icon: CircleDollarSign },
   { label: "Reports", icon: BarChart3 },
   { label: "Subscription", icon: CreditCard },
   { label: "Settings", icon: Settings },
 ];
-async function requestJson<T>(path: string): Promise<T> {
-  const response = await fetch(`${apiBaseUrl}${path}`, {
-    credentials: "include",
-  });
-  if (!response.ok) {
-    const body = (await response.json().catch(() => undefined)) as
-      | ApiError
-      | undefined;
-    const message = Array.isArray(body?.message)
-      ? body.message.join(". ")
-      : body?.message;
-    throw Object.assign(new Error(message || "Request failed"), {
-      status: response.status,
+function requestJson<T>(path: string): Promise<T> {
+  const existing = inFlightJsonRequests.get(path);
+  if (existing) return existing as Promise<T>;
+
+  const request = (async () => {
+    const response = await fetch(`${apiBaseUrl}${path}`, {
+      credentials: "include",
     });
-  }
-  return (await response.json()) as T;
+    if (!response.ok) {
+      const body = (await response.json().catch(() => undefined)) as
+        | ApiError
+        | undefined;
+      const message = Array.isArray(body?.message)
+        ? body.message.join(". ")
+        : body?.message;
+      throw Object.assign(new Error(message || "Request failed"), {
+        status: response.status,
+      });
+    }
+    return (await response.json()) as T;
+  })();
+  inFlightJsonRequests.set(path, request);
+  const clearRequest = () => {
+    if (inFlightJsonRequests.get(path) === request) {
+      inFlightJsonRequests.delete(path);
+    }
+  };
+  void request.then(clearRequest, clearRequest);
+  return request;
 }
 
 function isUnauthorized(error: unknown): boolean {
@@ -179,142 +193,6 @@ function formatActivity(action: string): string {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function DashboardSearch({
-  organisationId,
-  properties,
-  visibleSections,
-  onNavigate,
-}: {
-  organisationId?: string;
-  properties: Property[];
-  visibleSections: DashboardSection[];
-  onNavigate: (section: DashboardSection, propertySearch?: string) => void;
-}) {
-  const searchInput = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
-  const [tenants, setTenants] = useState<TenantSearchRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const matchingProperties = properties
-    .filter((property) => `${property.name} ${property.address} ${property.type}`.toLowerCase().includes(query.trim().toLowerCase()))
-    .slice(0, 4);
-  const matchingTenants = tenants
-    .filter((tenant) => `${tenant.legalName} ${tenant.email ?? ""} ${tenant.phone ?? ""}`.toLowerCase().includes(query.trim().toLowerCase()))
-    .slice(0, 4);
-  const matchingSections = navigation
-    .filter(
-      ({ label }) =>
-        visibleSections.includes(label) &&
-        label.toLowerCase().includes(query.trim().toLowerCase()),
-    )
-    .slice(0, 3);
-
-  useEffect(() => {
-    function handleShortcut(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        searchInput.current?.focus();
-      }
-    }
-    window.addEventListener("keydown", handleShortcut);
-    return () => window.removeEventListener("keydown", handleShortcut);
-  }, []);
-
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!organisationId || trimmed.length < 2) {
-      setTenants([]);
-      setSearchError(null);
-      setLoading(false);
-      return;
-    }
-    let active = true;
-    const timeout = window.setTimeout(() => {
-      setLoading(true);
-      setSearchError(null);
-      void requestJson<{ tenants: TenantSearchRecord[] }>(
-        `/organisations/${organisationId}/landlord/tenants`,
-      ).then(({ tenants: results }) => {
-        if (active) setTenants(results);
-      }).catch(() => {
-        if (active) setSearchError("Tenant search is temporarily unavailable.");
-      }).finally(() => {
-        if (active) setLoading(false);
-      });
-    }, 250);
-    return () => {
-      active = false;
-      window.clearTimeout(timeout);
-    };
-  }, [organisationId, query]);
-
-  function choose(section: DashboardSection, propertySearch?: string) {
-    onNavigate(section, propertySearch);
-    setQuery("");
-  }
-
-  return (
-    <div className="dashboard-search">
-      <Search size={17} aria-hidden="true" />
-      <input
-        ref={searchInput}
-        aria-label="Search properties, tenants and workspace"
-        placeholder="Search properties, tenants..."
-        value={query}
-        onChange={(event) => setQuery(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") setQuery("");
-          if (event.key === "Enter") {
-            const destination = matchingProperties.length
-              ? "Properties"
-              : matchingTenants.length
-                ? "Properties"
-                : matchingSections[0]?.label;
-            if (destination === "Properties" && matchingProperties.length) {
-              choose(destination, matchingProperties[0].name);
-            } else if (destination === "Properties" && matchingTenants.length) {
-              choose(destination, matchingTenants[0].legalName);
-            } else if (destination) {
-              choose(destination);
-            }
-          }
-        }}
-      />
-      <kbd>⌘ K</kbd>
-      {query.trim().length > 0 && (
-        <div className="dashboard-search-results" role="listbox" aria-label="Search results">
-          {loading && <span className="dashboard-search-message">Searching…</span>}
-          {searchError && <span className="dashboard-search-message">{searchError}</span>}
-          {matchingProperties.map((property) => (
-            <button type="button" role="option" key={property.id} onClick={() => choose("Properties", property.name)}>
-              <Building2 size={16} />
-              <span><b>{property.name}</b><small>{property.address}</small></span>
-              <small>Property</small>
-            </button>
-          ))}
-          {matchingTenants.map((tenant) => (
-            <button type="button" role="option" key={tenant.id} onClick={() => choose("Properties", tenant.legalName)}>
-              <Users size={16} />
-              <span><b>{tenant.legalName}</b><small>{tenant.email ?? tenant.phone ?? "Tenant"}</small></span>
-              <small>Tenant</small>
-            </button>
-          ))}
-          {matchingSections.map(({ label, icon: Icon }) => (
-            <button type="button" role="option" key={label} onClick={() => choose(label)}>
-              <Icon size={16} />
-              <span><b>{label}</b><small>Open workspace section</small></span>
-              <small>Section</small>
-            </button>
-          ))}
-          {!loading && !searchError && !matchingProperties.length && !matchingTenants.length && !matchingSections.length && (
-            <span className="dashboard-search-message">No matching records found.</span>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function ActivityPopover({
   activity,
   canOpenSettings,
@@ -329,11 +207,11 @@ function ActivityPopover({
   return (
     <div className="dashboard-activity-popover">
       <div className="dashboard-popover-heading">
-        <div><b>Recent activity</b><small>Latest changes in your workspace</small></div>
-        <button type="button" aria-label="Close activity" onClick={onClose}><X size={16} /></button>
+        <div><b>Notifications</b><small>Recent updates in your workspace</small></div>
+        <button type="button" aria-label="Close notifications" onClick={onClose}><X size={16} /></button>
       </div>
       {activity.length ? activity.slice(0, 5).map((item) => (
-        <article className="dashboard-popover-activity" key={item.id}>
+        <article className="dashboard-popover-activity" data-action={item.action} key={item.id}>
           <span><Clock3 size={14} /></span>
           <div><b>{formatActivity(item.action)}</b><small>{new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.createdAt))}</small></div>
         </article>
@@ -349,6 +227,16 @@ function ActivityPopover({
 
 export default function DashboardPage() {
   const router = useRouter();
+  const params = useParams<{ propertyId?: string }>();
+  const pathname = usePathname();
+  const propertyPathMatch = pathname.match(/^\/dashboard\/properties\/([^/]+)$/);
+  const routePropertyId =
+    params.propertyId ??
+    (propertyPathMatch ? decodeURIComponent(propertyPathMatch[1]) : undefined);
+  const [activePropertyId, setActivePropertyId] = useState(routePropertyId);
+  useEffect(() => {
+    setActivePropertyId(routePropertyId);
+  }, [routePropertyId]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -380,6 +268,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
 
     async function loadDashboard() {
       try {
@@ -387,6 +276,7 @@ export default function DashboardPage() {
         try {
           currentUser = await requestJson<{ user: User }>("/auth/me");
         } catch (requestError) {
+          if (controller.signal.aborted) return;
           if (!isUnauthorized(requestError)) throw requestError;
 
           const refreshResponse = await fetch(`${apiBaseUrl}/auth/refresh`, {
@@ -410,17 +300,18 @@ export default function DashboardPage() {
         const role = membership?.role ?? "";
         const loadPortfolioOverview = ["OWNER", "ADMIN", "MANAGER"].includes(role);
         let properties: Property[] = [];
-        let overview: OverviewData | null = null;
-        let subscription: DashboardData["subscription"] = null;
+        let overviewRequest: Promise<OverviewData | null> = Promise.resolve(null);
+        let subscriptionRequest: Promise<DashboardData["subscription"]> = Promise.resolve(null);
         if (organisation && loadPortfolioOverview) {
-          properties = (await requestJson<{ properties: Property[] }>(
+          const propertyResult = await requestJson<{ properties: Property[] }>(
             `/organisations/${organisation.id}/properties`,
-          )).properties;
-          overview = await requestJson<OverviewData>(
+          );
+          properties = propertyResult.properties;
+          overviewRequest = requestJson<OverviewData>(
             `/organisations/${organisation.id}/landlord`,
           );
           if (["OWNER", "ADMIN"].includes(role)) {
-            subscription = await requestJson<DashboardData["subscription"]>(
+            subscriptionRequest = requestJson<DashboardData["subscription"]>(
               `/organisations/${organisation.id}/landlord/subscription`,
             );
           }
@@ -430,7 +321,7 @@ export default function DashboardPage() {
           if (!sectionInitialized.current) {
             setActiveSection(
               role === "ACCOUNTANT"
-                ? "Reports"
+                ? "Payments"
                 : "Properties",
             );
             sectionInitialized.current = true;
@@ -440,13 +331,24 @@ export default function DashboardPage() {
             organisation,
             role: membership?.role ?? "",
             properties,
-            subscription,
-            overview,
+            subscription: null,
+            overview: null,
             invitations,
           });
+          setLoading(false);
+        }
+
+        const [overview, subscription] = await Promise.all([
+          overviewRequest,
+          subscriptionRequest,
+        ]);
+        if (active) {
+          setData((current) =>
+            current ? { ...current, overview, subscription } : current,
+          );
         }
       } catch (requestError) {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
 
         if (isUnauthorized(requestError)) {
           router.replace("/login");
@@ -468,6 +370,7 @@ export default function DashboardPage() {
     void loadDashboard();
     return () => {
       active = false;
+      controller.abort();
     };
   }, [router, refreshKey]);
 
@@ -534,10 +437,10 @@ export default function DashboardPage() {
   }
 
   const visibleNavigation = navigation.filter(({ label }) => {
-    if (data.role === "ACCOUNTANT") return label === "Reports";
-    if (data.role === "MANAGER") return ["Properties", "Reports"].includes(label);
+    if (data.role === "ACCOUNTANT") return label === "Payments";
+    if (data.role === "MANAGER") return ["Properties", "Team", "Reports"].includes(label);
     if (data.role === "MAINTENANCE_STAFF") return label === "Properties";
-    return ["OWNER", "ADMIN"].includes(data.role);
+    return ["OWNER", "ADMIN"].includes(data.role) && label !== "Payments";
   });
   const canManageWorkspaceSettings = ["OWNER", "ADMIN"].includes(data.role);
   const canCreateProperties = ["OWNER", "ADMIN"].includes(data.role);
@@ -602,38 +505,16 @@ export default function DashboardPage() {
 
       <div className="landlord-main">
         <header className="landlord-topbar">
-          <button
-            className="dashboard-menu-button"
-            type="button"
-            aria-label={navigationOpen ? "Close navigation" : "Open navigation"}
-            aria-expanded={navigationOpen}
-            aria-controls="landlord-dashboard-navigation"
-            onClick={() => setNavigationOpen((open) => !open)}
-          >
-            {navigationOpen ? <X size={19} /> : <Menu size={21} />}
-          </button>
-          <div className="dashboard-breadcrumb">
-            <span>Workspace</span>
-            <span aria-hidden="true">/</span>
-            <b>{activeSection}</b>
-          </div>
-          <div className="dashboard-brand-context">
-            <strong>PropEase</strong>
-            <span>Rwanda Portfolio</span>
-          </div>
-          {["OWNER", "ADMIN", "MANAGER"].includes(data.role) && (
-            <DashboardSearch
-              organisationId={data.organisation?.id}
-              properties={data.properties}
-              visibleSections={visibleNavigation.map(({ label }) => label)}
-              onNavigate={(section, searchQuery) => {
-                setActiveSection(section);
-                if (section === "Properties") {
-                  setPropertySearchQuery(searchQuery ?? "");
-                }
-              }}
+          <div className="dashboard-topbar-leading">
+            <Image
+              className="dashboard-topbar-logo"
+              src="/images/new logo.png"
+              alt="PropEase"
+              width={400}
+              height={133}
+              priority
             />
-          )}
+          </div>
           {activeSection === "Properties" && data.subscription && (
             <span className="dashboard-plan-usage">
               <strong>{data.subscription.subscription.plan.name}</strong>
@@ -650,7 +531,7 @@ export default function DashboardPage() {
               <button
                 className={`dashboard-icon-button${notificationsOpen ? " is-open" : ""}`}
                 type="button"
-                aria-label="Recent activity"
+                aria-label="Notifications"
                 aria-expanded={notificationsOpen}
                 onClick={() => { setNotificationsOpen((open) => !open); setProfileOpen(false); }}
               >
@@ -698,6 +579,19 @@ export default function DashboardPage() {
           </div>
         </header>
 
+        <div className="dashboard-navigation-toggle-row">
+          <button
+            className="dashboard-menu-button"
+            type="button"
+            aria-label={navigationOpen ? "Close navigation" : "Open navigation"}
+            aria-expanded={navigationOpen}
+            aria-controls="landlord-dashboard-navigation"
+            onClick={() => setNavigationOpen((open) => !open)}
+          >
+            {navigationOpen ? <X size={19} /> : <Menu size={21} />}
+          </button>
+        </div>
+
         <div className={`landlord-content${activeSection === "Properties" ? " is-property-command-center" : ""}`}>
           {!data.organisation ? (
             <PendingInvitations
@@ -711,7 +605,7 @@ export default function DashboardPage() {
             </section>
           ) : (
             <LandlordSectionWorkspace
-              section={activeSection}
+              section={activeSection === "Payments" ? "Rent & Deposits" : activeSection}
               organisationId={data.organisation?.id ?? ""}
               organisationType={data.organisation?.type ?? "LANDLORD"}
               currency={data.organisation?.currency ?? "RWF"}
@@ -720,6 +614,8 @@ export default function DashboardPage() {
               portfolioPropertyId={portfolioPropertyId}
               onPortfolioPropertyChange={setPortfolioPropertyId}
               initialPropertySearch={propertySearchQuery}
+              initialPropertyId={activePropertyId}
+              onPropertyRouteChange={setActivePropertyId}
               onUpdated={() => setRefreshKey((key) => key + 1)}
             />
           )}
@@ -886,7 +782,7 @@ function Overview({
           value={money(summary?.outstandingRent)}
           note={Number(summary?.outstandingRent ?? 0) > 0 ? "Needs attention" : "No rent outstanding"}
           attention={Number(summary?.outstandingRent ?? 0) > 0}
-          onClick={() => onOpenSection("Rent & Deposits")}
+          onClick={onOpenProperties}
         />
       </section>
 
