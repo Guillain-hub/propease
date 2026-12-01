@@ -3024,8 +3024,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .properties-table-heading p { margin: 5px 0 0; color: #7d8b99; font-size: 10px; }
 .properties-period-picker,.properties-filter { display: grid; gap: 5px; }
 .properties-period-picker > span,.properties-filter > span { color: #718196; font-size: 9px; font-weight: 700; letter-spacing: .35px; text-transform: uppercase; }
-.properties-period-picker input,.properties-filter select { min-height: 36px; border: 1px solid #dfe6ee; border-radius: 7px; padding: 7px 9px; background: #fff; color: #344a61; font: inherit; font-size: 10px; }
-.properties-period-picker input:focus,.properties-filter select:focus,.properties-search input:focus { border-color: #8ca3bc; outline: 3px solid rgba(75,116,165,.13); }
+.properties-period-picker input,.properties-period-picker select,.properties-filter select { min-height: 36px; border: 1px solid #dfe6ee; border-radius: 7px; padding: 7px 9px; background: #fff; color: #344a61; font: inherit; font-size: 10px; }
+.properties-period-picker input:focus,.properties-period-picker select:focus,.properties-filter select:focus,.properties-search input:focus { border-color: #8ca3bc; outline: 3px solid rgba(75,116,165,.13); }
 .properties-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 12px 20px 14px; border-top: 1px solid #eef1f4; border-bottom: 1px solid #e8edf2; background: #fbfcfd; }
 .properties-search { position: relative; flex: 1 1 270px; min-width: 210px; }
 .properties-search > svg { position: absolute; top: 50%; left: 11px; color: #7b8b9b; transform: translateY(-50%); pointer-events: none; }
@@ -4296,12 +4296,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   letter-spacing: 0;
   text-transform: none;
 }
-.properties-reference-dashboard .properties-period-picker input {
+.properties-reference-dashboard .properties-period-picker input,
+.properties-reference-dashboard .properties-period-picker select {
   min-height: 34px;
   border-color: #e0e6ec;
   border-radius: 6px;
   padding: 6px 9px;
   font-size: 10px;
+}
+.properties-reference-dashboard .properties-period-picker .property-rent-month-select {
+  width: 142px;
+  flex: 0 0 auto;
 }
 .properties-reference-controls {
   align-items: center;
@@ -4677,7 +4682,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 @media (max-width: 520px) {
   .properties-reference-dashboard .properties-table-heading { flex-direction: row; align-items: center; }
   .properties-reference-dashboard .properties-period-picker { width: auto; flex-direction: column; align-items: flex-start; gap: 4px; }
-  .properties-reference-dashboard .properties-period-picker input { width: 142px; }
+  .properties-reference-dashboard .properties-period-picker input,
+  .properties-reference-dashboard .properties-period-picker select { width: 142px; }
 }
 .properties-reference-dashboard .properties-table-scroll { width: 100%; overflow-x: auto; }
 .properties-reference-dashboard .properties-reference-table {
@@ -4872,7 +4878,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   color: #85878d;
   font-weight: 550;
 }
-.properties-reference-dashboard .properties-period-picker input { color: #42444a; }
+.properties-reference-dashboard .properties-period-picker input,
+.properties-reference-dashboard .properties-period-picker select { color: #42444a; }
 .properties-reference-dashboard .properties-reference-controls .properties-search > svg {
   color: #8b8d93;
 }
@@ -5022,7 +5029,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .properties-reference-dashboard .properties-reference-table th,
 .properties-reference-dashboard .properties-reference-controls .properties-search input,
 .properties-reference-dashboard .properties-reference-controls .properties-filter select,
-.properties-reference-dashboard .properties-period-picker input {
+.properties-reference-dashboard .properties-period-picker input,
+.properties-reference-dashboard .properties-period-picker select {
   background-color: #fff !important;
 }
 .properties-reference-dashboard .properties-reference-table th {
@@ -5090,6 +5098,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .landlord-section.is-properties-section .properties-reference-controls input,
 .landlord-section.is-properties-section .properties-reference-controls select,
 .landlord-section.is-properties-section .properties-period-picker input,
+.landlord-section.is-properties-section .properties-period-picker select,
 .landlord-section.is-properties-section .properties-reset-button {
   border-color: #e0e5ed !important;
   background: #fff !important;

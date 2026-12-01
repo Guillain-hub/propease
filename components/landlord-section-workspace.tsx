@@ -78,6 +78,15 @@ type SectionName =
   | "Team"
   | "Subscription"
   | "Settings";
+type PortfolioRentStatus =
+  | "PAID"
+  | "PARTIAL"
+  | "UNPAID"
+  | "OVERDUE"
+  | "NOT_DUE"
+  | "DUE_TODAY"
+  | "NOT_CHARGED"
+  | "NO_TENANTS";
 type PortfolioRow = {
   property: ValueRecord;
   propertyId: string;
@@ -88,7 +97,8 @@ type PortfolioRow = {
   scheduledInspectionCount: number;
   completedInspectionCount: number;
   utilityBillCount: number;
-  rentStatus: "PAID" | "PARTIAL" | "UNPAID" | "OVERDUE" | "NOT_CHARGED" | "NO_TENANTS";
+  rentStatus: PortfolioRentStatus;
+  rentStatusDetail: string | null;
   missingLeaseTenancies: number;
   units: number;
   occupied: number;
@@ -180,7 +190,8 @@ type UnitLedgerDetails = {
   expiring: boolean;
   rentAmount: bigint;
   balance: bigint;
-  rentStatus: PortfolioRow["rentStatus"];
+  rentStatus: PortfolioRentStatus;
+  rentStatusDetail: string | null;
   depositHeld: bigint;
   depositRequired: bigint;
   openMaintenance: ValueRecord[];
@@ -622,6 +633,87 @@ function rentPeriodLabel(value: unknown): string {
   }).format(new Date(Date.UTC(year, month - 1, 1)));
 }
 
+function rentPeriodDateRange(value: string): { start: string; end: string } | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  return {
+    start: `${value}-01`,
+    end: new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10),
+  };
+}
+
+function rentDueDateLabel(value: string): string {
+  const date = value.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return value;
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(`${date}T00:00:00.000Z`));
+}
+
+function portfolioRentStatus(
+  charges: ValueRecord[],
+  tenancyCount: number,
+  today: string,
+): { status: PortfolioRentStatus; detail: string | null } {
+  const validCharges = charges.filter((charge) => charge.status !== "VOID");
+  if (tenancyCount === 0) return { status: "NO_TENANTS", detail: null };
+  if (!validCharges.length) return { status: "NOT_CHARGED", detail: null };
+
+  const balance = validCharges.reduce(
+    (sum, charge) => sum + amountMinorUnits(charge.balance),
+    BigInt(0),
+  );
+  const paidAmount = validCharges.reduce((sum, charge) => {
+    const paid = amountMinorUnits(charge.amount) - amountMinorUnits(charge.balance);
+    return sum + (paid > BigInt(0) ? paid : BigInt(0));
+  }, BigInt(0));
+  const chargedTenancyIds = new Set(
+    validCharges.map((charge) => stringValue(nested(charge, "tenancy", "id"), "")),
+  );
+
+  if (balance <= BigInt(0)) {
+    if (chargedTenancyIds.size < tenancyCount) {
+      return {
+        status: paidAmount > BigInt(0) ? "PARTIAL" : "NOT_CHARGED",
+        detail: null,
+      };
+    }
+    return { status: "PAID", detail: null };
+  }
+
+  const outstandingCharges = validCharges.filter(
+    (charge) => amountMinorUnits(charge.balance) > BigInt(0),
+  );
+  const dueDates = outstandingCharges.map((charge) =>
+    stringValue(charge.dueDate, "").slice(0, 10),
+  );
+  if (dueDates.some((dueDate) => /^\d{4}-\d{2}-\d{2}$/.test(dueDate) && dueDate < today)) {
+    return { status: "OVERDUE", detail: null };
+  }
+  if (dueDates.some((dueDate) => dueDate === today)) {
+    return { status: "DUE_TODAY", detail: null };
+  }
+
+  const nextDueDate = dueDates
+    .filter((dueDate) => /^\d{4}-\d{2}-\d{2}$/.test(dueDate) && dueDate > today)
+    .sort()[0];
+  if (nextDueDate) {
+    return {
+      status: "NOT_DUE",
+      detail: `Next due ${rentDueDateLabel(nextDueDate)}`,
+    };
+  }
+  return {
+    status: paidAmount > BigInt(0) ? "PARTIAL" : "UNPAID",
+    detail: null,
+  };
+}
+
 function rentPeriodsBetween(startPeriod: string, endPeriod: string): string[] {
   if (!/^\d{4}-\d{2}$/.test(endPeriod)) return [];
   const first = /^\d{4}-\d{2}$/.test(startPeriod) ? startPeriod : endPeriod;
@@ -839,6 +931,7 @@ export function LandlordSectionWorkspace({
   const [expandedPropertyIds, setExpandedPropertyIds] = useState<
     Record<string, boolean>
   >({});
+  const [rentPeriod, setRentPeriod] = useState(new Date().toISOString().slice(0, 7));
   const [expensePeriod, setExpensePeriod] = useState(new Date().toISOString().slice(0, 7));
   const [propertyPage, setPropertyPage] = useState(1);
   const [showAdditionalFilters, setShowAdditionalFilters] = useState(false);
@@ -1227,6 +1320,20 @@ export function LandlordSectionWorkspace({
   const tenancies = rowsFor(data, "tenancies");
   const leases = rowsFor(data, "leases");
   const charges = rowsFor(data, "charges");
+  const currentRentMonth = new Date().toISOString().slice(0, 7);
+  const rentMonthPeriods = [
+    currentRentMonth,
+    rentPeriod,
+    ...charges.map((charge) => stringValue(charge.period, "")),
+    ...rowsFor(data, "payments").map((payment) =>
+      stringValue(payment.receivedAt, "").slice(0, 7),
+    ),
+  ].filter((period) => rentPeriodDateRange(period));
+  const sortedRentMonthPeriods = [...new Set(rentMonthPeriods)].sort();
+  const rentMonthOptions = rentPeriodsBetween(
+    sortedRentMonthPeriods[0] ?? currentRentMonth,
+    sortedRentMonthPeriods[sortedRentMonthPeriods.length - 1] ?? currentRentMonth,
+  ).sort((left, right) => right.localeCompare(left));
   const deposits = rowsFor(data, "deposits");
   const portfolioRows = useMemo<PortfolioRow[]>(() => {
     const now = new Date();
@@ -1235,6 +1342,9 @@ export function LandlordSectionWorkspace({
       .toISOString()
       .slice(0, 10);
     const currentMonth = now.toISOString().slice(0, 7);
+    const selectedRentPeriod = rentPeriod || currentMonth;
+    const selectedRentRange = rentPeriodDateRange(selectedRentPeriod) ??
+      rentPeriodDateRange(currentMonth)!;
     const selectedExpenseMonth = expensePeriod || currentMonth;
     const inspectionRows = rowsFor(data, "inspections");
     const maintenanceRows = rowsFor(data, "requests");
@@ -1264,6 +1374,25 @@ export function LandlordSectionWorkspace({
         tenancies
           .filter((tenancy) => propertyIdFrom(tenancy) === propertyId)
           .map((tenancy) => stringValue(tenancy.id, "")),
+      );
+      const propertyTenancies = tenancies.filter(
+        (tenancy) =>
+          propertyIdFrom(tenancy) === propertyId &&
+          (!propertyUnits.length ||
+            unitIds.has(stringValue(nested(tenancy, "unit", "id"), ""))),
+      );
+      const periodTenancies = selectedRentPeriod === currentMonth
+        ? activeTenancies
+        : propertyTenancies.filter((tenancy) => {
+            const moveInDate = stringValue(tenancy.moveInDate, "").slice(0, 10);
+            const moveOutDate = stringValue(tenancy.moveOutDate, "").slice(0, 10);
+            return (
+              moveInDate <= selectedRentRange.end &&
+              (!moveOutDate || moveOutDate >= selectedRentRange.start)
+            );
+          });
+      const periodTenancyIds = new Set(
+        periodTenancies.map((tenancy) => stringValue(tenancy.id, "")),
       );
       const propertyLeases = leaseRows.filter((lease) =>
         propertyTenancyIds.has(stringValue(nested(lease, "tenancy", "id"), "")),
@@ -1314,101 +1443,77 @@ export function LandlordSectionWorkspace({
           !activeUnitIds.has(stringValue(unit.id, "")) &&
           !reservedUnitIds.has(stringValue(unit.id, "")),
       ).length;
-      const activeTenancyIds = new Set(activeTenancies.map((tenancy) => stringValue(tenancy.id, "")));
-      const currentCharges = charges.filter(
+      const periodCharges = charges.filter(
         (charge) =>
-          activeTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")) &&
-          stringValue(charge.period, "") === currentMonth &&
+          periodTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")) &&
+          stringValue(charge.period, "") === selectedRentPeriod &&
           charge.status !== "VOID",
       );
-      const currentChargeTenancyIds = new Set(
-        currentCharges.map((charge) => stringValue(nested(charge, "tenancy", "id"), "")),
+      const rentStatusResult = portfolioRentStatus(
+        periodCharges,
+        periodTenancies.length,
+        today,
       );
-      const currentChargeBalance = currentCharges.reduce(
-        (sum, charge) => sum + amountMinorUnits(charge.balance),
-        BigInt(0),
-      );
-      const currentChargePaid = currentCharges.reduce(
-        (sum, charge) => {
-          const paid = amountMinorUnits(charge.amount) - amountMinorUnits(charge.balance);
-          return sum + (paid > BigInt(0) ? paid : BigInt(0));
-        },
-        BigInt(0),
-      );
-      const hasOverdueCurrentCharge = currentCharges.some(
-        (charge) =>
-          amountMinorUnits(charge.balance) > BigInt(0) &&
-          (charge.status === "OVERDUE" ||
-            (Boolean(charge.dueDate) && stringValue(charge.dueDate, "").slice(0, 10) < today)),
-      );
-      const rentStatus: PortfolioRow["rentStatus"] =
-        activeTenancies.length === 0
-          ? "NO_TENANTS"
-          : currentCharges.length === 0
-            ? "NOT_CHARGED"
-            : currentChargeBalance <= BigInt(0)
-              ? currentChargeTenancyIds.size < activeTenancies.length
-                ? currentChargePaid > BigInt(0) ? "PARTIAL" : "NOT_CHARGED"
-                : "PAID"
-              : hasOverdueCurrentCharge
-                ? "OVERDUE"
-                : currentChargePaid > BigInt(0)
-                  ? "PARTIAL"
-                  : "UNPAID";
-      const propertyCharges = charges.filter(
-        (charge) =>
-            propertyTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")) &&
-            stringValue(charge.period, "") === currentMonth &&
-            charge.status !== "VOID",
-      );
+      const rentStatus = rentStatusResult.status;
       const collected = paymentRows
         .filter(
           (payment) =>
             !payment.reversedAt &&
-            stringValue(payment.receivedAt, "").slice(0, 7) === currentMonth,
+            stringValue(payment.receivedAt, "").slice(0, 7) === selectedRentPeriod,
         )
         .reduce(
-            (sum, payment) => {
-              const paymentPropertyId = stringValue(
-                nested(payment, "tenancy", "unit", "propertyId"),
-                "",
+          (sum, payment) => {
+            const paymentPropertyId = stringValue(
+              nested(payment, "tenancy", "unit", "propertyId"),
+              "",
+            );
+            if (paymentPropertyId) {
+              return paymentPropertyId === propertyId
+                ? sum + amountMinorUnits(payment.amount)
+                : sum;
+            }
+            return sum + rowsFor(payment, "allocations")
+              .filter(
+                (allocation) =>
+                  stringValue(
+                    nested(allocation, "rentCharge", "tenancy", "unit", "propertyId"),
+                    "",
+                  ) === propertyId,
+              )
+              .reduce(
+                (allocationSum, allocation) =>
+                  allocationSum + amountMinorUnits(allocation.allocatedAmount),
+                BigInt(0),
               );
-              if (paymentPropertyId) {
-                return paymentPropertyId === propertyId
-                  ? sum + amountMinorUnits(payment.amount)
-                  : sum;
-              }
-              return sum + rowsFor(payment, "allocations")
-                .filter(
-                  (allocation) =>
-                    stringValue(
-                      nested(allocation, "rentCharge", "tenancy", "unit", "propertyId"),
-                      "",
-                    ) === propertyId,
-                )
-                .reduce(
-                  (allocationSum, allocation) =>
-                    allocationSum + amountMinorUnits(allocation.allocatedAmount),
-                  BigInt(0),
-                );
-            },
-            BigInt(0),
-        );
-      const outstanding = propertyCharges.reduce(
-          (sum, charge) => sum + amountMinorUnits(charge.balance),
+          },
           BigInt(0),
+        );
+      const outstanding = periodCharges.reduce(
+        (sum, charge) => sum + amountMinorUnits(charge.balance),
+        BigInt(0),
       );
-      const expected = activeTenancies.reduce(
+      const expected = periodTenancies.reduce(
         (sum, tenancy) => {
-          const currentLease = leaseRows.find(
-            (lease) =>
-              nested(lease, "tenancy", "id") === tenancy.id &&
-              lease.status === "ACTIVE" &&
-              stringValue(lease.startDate, "").slice(0, 10) <= today &&
-              stringValue(lease.endDate, "").slice(0, 10) >= today,
+          const tenancyId = stringValue(tenancy.id, "");
+          const periodCharge = periodCharges.find(
+            (charge) =>
+              stringValue(nested(charge, "tenancy", "id"), "") === tenancyId,
           );
+          const currentLease = leaseRows
+            .filter(
+              (lease) =>
+                nested(lease, "tenancy", "id") === tenancy.id &&
+                ["ACTIVE", "EXPIRED", "TERMINATED"].includes(stringValue(lease.status, "")) &&
+                stringValue(lease.startDate, "").slice(0, 10) <= selectedRentRange.end &&
+                stringValue(lease.endDate, "").slice(0, 10) >= selectedRentRange.start,
+              )
+            .sort((left, right) =>
+              stringValue(right.startDate, "").localeCompare(stringValue(left.startDate, "")),
+            )[0];
           const unit = propertyUnits.find((item) => item.id === nested(tenancy, "unit", "id"));
-          return sum + amountMinorUnits(currentLease?.rentAmount ?? unit?.rentAmount);
+          return sum + amountMinorUnits(
+            periodCharge?.amount ?? currentLease?.rentAmount ?? unit?.rentAmount,
+          );
         },
         BigInt(0),
       );
@@ -1422,7 +1527,8 @@ export function LandlordSectionWorkspace({
         .reduce((sum, expense) => sum + amountMinorUnits(expense.amount), BigInt(0));
       const overdue = charges.filter(
         (charge) =>
-        propertyTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")) &&
+          periodTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")) &&
+          stringValue(charge.period, "") === selectedRentPeriod &&
           charge.status !== "VOID" &&
           amountMinorUnits(charge.balance) > BigInt(0) &&
           stringValue(charge.dueDate, "").slice(0, 10) < today,
@@ -1733,6 +1839,7 @@ export function LandlordSectionWorkspace({
         ).length,
         utilityBillCount: propertyUtilityBills.length,
         rentStatus,
+        rentStatusDetail: rentStatusResult.detail,
         missingLeaseTenancies,
         units: propertyUnits.length,
         occupied,
@@ -1752,7 +1859,7 @@ export function LandlordSectionWorkspace({
         actionItems: attentionItems,
       };
       });
-  }, [properties, units, tenancies, charges, data, expensePeriod, portfolioPropertyId, attentionReadIds, propertyView]);
+  }, [properties, units, tenancies, charges, data, expensePeriod, rentPeriod, portfolioPropertyId, attentionReadIds, propertyView]);
   const clientSummaries = useMemo<ClientPortfolioSummary[]>(() => {
     return rowsFor(data, "propertyOwners").map((owner) => {
       const ownerId = stringValue(owner.id, "");
@@ -3373,6 +3480,9 @@ export function LandlordSectionWorkspace({
   const FormIcon = sectionIcons[section];
   const portfolioToday = new Date().toISOString().slice(0, 10);
   const currentRentPeriod = portfolioToday.slice(0, 7);
+  const selectedRentPeriod = rentPeriod || currentRentPeriod;
+  const selectedRentRange = rentPeriodDateRange(selectedRentPeriod) ??
+    rentPeriodDateRange(currentRentPeriod)!;
   const leaseExpiringCutoff = new Date(
     Date.now() + 60 * 24 * 60 * 60 * 1000,
   )
@@ -3387,7 +3497,32 @@ export function LandlordSectionWorkspace({
       unitTenancies.find((tenancy) => tenancy.status === "ACTIVE") ?? null;
     const upcomingTenancy =
       unitTenancies.find((tenancy) => tenancy.status === "UPCOMING") ?? null;
-    const tenancy = activeTenancy ?? upcomingTenancy;
+    const periodCharge = charges.find(
+      (charge) =>
+        stringValue(charge.period, "") === selectedRentPeriod &&
+        charge.status !== "VOID" &&
+        unitTenancies.some(
+          (item) => stringValue(item.id, "") === stringValue(nested(charge, "tenancy", "id"), ""),
+        ),
+    );
+    const periodChargeTenancy = unitTenancies.find(
+      (item) => stringValue(item.id, "") === stringValue(nested(periodCharge, "tenancy", "id"), ""),
+    ) ?? null;
+    const periodTenancy = unitTenancies
+      .filter((item) => {
+        const moveInDate = stringValue(item.moveInDate, "").slice(0, 10);
+        const moveOutDate = stringValue(item.moveOutDate, "").slice(0, 10);
+        return (
+          moveInDate <= selectedRentRange.end &&
+          (!moveOutDate || moveOutDate >= selectedRentRange.start)
+        );
+      })
+      .sort((left, right) =>
+        stringValue(right.moveInDate, "").localeCompare(stringValue(left.moveInDate, "")),
+      )[0] ?? null;
+    const tenancy = selectedRentPeriod === currentRentPeriod
+      ? activeTenancy ?? upcomingTenancy ?? periodChargeTenancy
+      : periodChargeTenancy ?? periodTenancy ?? activeTenancy ?? upcomingTenancy;
     const tenancyId = stringValue(tenancy?.id, "");
     const unitLeases = leases.filter(
       (lease) =>
@@ -3399,6 +3534,16 @@ export function LandlordSectionWorkspace({
         stringValue(lease.startDate, "").slice(0, 10) <= portfolioToday &&
         stringValue(lease.endDate, "").slice(0, 10) >= portfolioToday,
     );
+    const periodLease = unitLeases
+      .filter(
+        (lease) =>
+          ["ACTIVE", "EXPIRED", "TERMINATED"].includes(stringValue(lease.status, "")) &&
+          stringValue(lease.startDate, "").slice(0, 10) <= selectedRentRange.end &&
+          stringValue(lease.endDate, "").slice(0, 10) >= selectedRentRange.start,
+      )
+      .sort((left, right) =>
+        stringValue(right.startDate, "").localeCompare(stringValue(left.startDate, "")),
+      )[0];
     const changeRequestLease = unitLeases.find(
       (lease) => lease.status === "CHANGES_REQUESTED",
     );
@@ -3406,48 +3551,29 @@ export function LandlordSectionWorkspace({
       (lease) => lease.status === "PENDING_TENANT_REVIEW",
     );
     const relevantLease =
-      changeRequestLease ??
-      pendingReviewLease ??
-      activeLease ??
-      unitLeases.find((lease) =>
-        ["TENANT_ACCEPTED", "TENANT_DECLINED", "DRAFT"].includes(
-          stringValue(lease.status, ""),
-        ),
-      );
-    const currentCharges = charges.filter(
+      selectedRentPeriod === currentRentPeriod
+        ? changeRequestLease ?? pendingReviewLease ?? activeLease ?? periodLease
+        : periodLease ?? changeRequestLease ?? pendingReviewLease ?? activeLease ??
+          unitLeases.find((lease) =>
+            ["TENANT_ACCEPTED", "TENANT_DECLINED", "DRAFT"].includes(
+              stringValue(lease.status, ""),
+            ),
+          );
+    const periodCharges = charges.filter(
       (charge) =>
         stringValue(nested(charge, "tenancy", "id"), "") === tenancyId &&
-        stringValue(charge.period, "") === currentRentPeriod &&
+        stringValue(charge.period, "") === selectedRentPeriod &&
         charge.status !== "VOID",
     );
-    const balance = currentCharges.reduce(
+    const balance = periodCharges.reduce(
       (sum, charge) => sum + amountMinorUnits(charge.balance),
       BigInt(0),
     );
-    const paidAmount = currentCharges.reduce(
-      (sum, charge) => {
-        const paid = amountMinorUnits(charge.amount) - amountMinorUnits(charge.balance);
-        return sum + (paid > BigInt(0) ? paid : BigInt(0));
-      },
-      BigInt(0),
+    const rentStatusResult = portfolioRentStatus(
+      periodCharges,
+      tenancy ? 1 : 0,
+      portfolioToday,
     );
-    const hasOverdueCharge = currentCharges.some(
-      (charge) =>
-        amountMinorUnits(charge.balance) > BigInt(0) &&
-        (charge.status === "OVERDUE" ||
-          stringValue(charge.dueDate, "").slice(0, 10) < portfolioToday),
-    );
-    const rentStatus: PortfolioRow["rentStatus"] = !activeTenancy
-      ? "NO_TENANTS"
-      : currentCharges.length === 0
-        ? "NOT_CHARGED"
-        : balance <= BigInt(0)
-          ? "PAID"
-          : hasOverdueCharge
-            ? "OVERDUE"
-            : paidAmount > BigInt(0)
-              ? "PARTIAL"
-              : "UNPAID";
     const deposit = deposits.find(
       (item) =>
         stringValue(nested(item, "tenancy", "id"), "") === tenancyId,
@@ -3485,12 +3611,15 @@ export function LandlordSectionWorkspace({
         activeLeaseEndDate.slice(0, 10) >= portfolioToday &&
         activeLeaseEndDate.slice(0, 10) <= leaseExpiringCutoff,
       rentAmount: amountMinorUnits(
-        activeLease?.rentAmount ??
+        periodCharges[0]?.amount ??
+          relevantLease?.rentAmount ??
+          activeLease?.rentAmount ??
           unitLeases.find((lease) => lease.status === "TENANT_ACCEPTED")?.rentAmount ??
           unit.rentAmount,
       ),
       balance,
-      rentStatus,
+      rentStatus: rentStatusResult.status,
+      rentStatusDetail: rentStatusResult.detail,
       depositHeld: amountMinorUnits(deposit?.heldBalance ?? deposit?.receivedAmount),
       depositRequired: amountMinorUnits(deposit?.requiredAmount),
       openMaintenance,
@@ -3749,13 +3878,28 @@ export function LandlordSectionWorkspace({
                 <div>
                   <h2 id="property-portfolio-overview-title">Portfolio Overview</h2>
                   <p>
-                    {new Intl.DateTimeFormat("en", {
-                      month: "long",
-                      year: "numeric",
-                    }).format(new Date())} Billing Cycle · All amounts in {currency}
+                    {rentPeriodLabel(selectedRentPeriod)} Billing Cycle · All amounts in {currency}
                   </p>
                 </div>
                 <div className="property-portfolio-header-controls">
+                  <label className="properties-period-picker">
+                    <span>Rent month</span>
+                    <span className="rent-payment-select-wrap property-rent-month-select">
+                      <select
+                        value={selectedRentPeriod}
+                        onChange={(event) => {
+                          setRentPeriod(event.target.value);
+                          setPropertyPage(1);
+                        }}
+                        aria-label="Rent month"
+                      >
+                        {rentMonthOptions.map((period) => (
+                          <option key={period} value={period}>{rentPeriodLabel(period)}</option>
+                        ))}
+                      </select>
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </span>
+                  </label>
                   <label className="dashboard-portfolio-selector">
                     <span className="sr-only">Select portfolio property</span>
                     <select
@@ -3804,21 +3948,21 @@ export function LandlordSectionWorkspace({
                   </div>
                   <strong className="tabular-nums">{formatAmount(portfolioTotals.collected, currency)}</strong>
                   <p>
-                    of {formatAmount(portfolioTotals.expected, currency)} expected
+                    Received in {rentPeriodLabel(selectedRentPeriod)} · of {formatAmount(portfolioTotals.expected, currency)} expected
                     <b>{collectionRate}%</b>
                   </p>
-                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% rent collected`}>
+                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% rent collected in ${rentPeriodLabel(selectedRentPeriod)}`}>
                     <span style={{ width: `${collectionRate}%` }} />
                   </div>
                 </article>
                 <article className="property-portfolio-kpi">
                   <div className="property-portfolio-kpi-heading">
-                    <span>Outstanding Arrears</span>
+                    <span>Rent Outstanding</span>
                     <span className="property-portfolio-kpi-icon is-warning"><CalendarDays size={17} aria-hidden="true" /></span>
                   </div>
                   <strong className="is-arrears tabular-nums">{formatAmount(portfolioTotals.outstanding, currency)}</strong>
                   <p>
-                    {portfolioRows.filter((row) => row.outstanding > BigInt(0)).length} properties with a balance
+                    {rentPeriodLabel(selectedRentPeriod)} · {portfolioRows.filter((row) => row.outstanding > BigInt(0)).length} properties with a balance
                     {portfolioTotals.outstanding > BigInt(0) && (
                       <button
                         type="button"
@@ -3860,7 +4004,7 @@ export function LandlordSectionWorkspace({
                 <div className="property-ledger-quick-filters" role="group" aria-label="Filter property ledger">
                   {([
                     ["all", "All"],
-                    ["outstanding", "Overdue / Partial"],
+                    ["outstanding", "Rent balance"],
                     ["vacant", "Vacant"],
                     ["expiring", "Expiring Soon"],
                   ] as const).map(([filter, label]) => (
@@ -3963,7 +4107,7 @@ export function LandlordSectionWorkspace({
                   </select>
                 </label>
                 <label className="properties-period-picker">
-                  <span>Reporting period</span>
+                  <span>Expense period</span>
                   <input
                     type="month"
                     value={expensePeriod}
@@ -3971,7 +4115,7 @@ export function LandlordSectionWorkspace({
                       setExpensePeriod(event.target.value);
                       setPropertyPage(1);
                     }}
-                    aria-label="Reporting period"
+                    aria-label="Expense period"
                   />
                 </label>
                 <button
@@ -3983,6 +4127,7 @@ export function LandlordSectionWorkspace({
                     setOccupancyFilter("all");
                     setPropertyStatusFilter("all");
                     setPropertyQuickFilter("all");
+                    setRentPeriod(new Date().toISOString().slice(0, 7));
                     setExpensePeriod(new Date().toISOString().slice(0, 7));
                     setPropertyPage(1);
                   }}
@@ -3998,7 +4143,7 @@ export function LandlordSectionWorkspace({
                     <tr>
                       <th><span className="property-ledger-th-label"><Building2 size={14} aria-hidden="true" /> Property / Unit</span></th>
                       <th><span className="property-ledger-th-label"><Users size={14} aria-hidden="true" /> Tenant &amp; Lease</span></th>
-                      <th><span className="property-ledger-th-label"><Banknote size={14} aria-hidden="true" /> Rent &amp; Payment Status ({currency})</span></th>
+                      <th><span className="property-ledger-th-label"><Banknote size={14} aria-hidden="true" /> Rent &amp; Payment Status · {rentPeriodLabel(selectedRentPeriod)} ({currency})</span></th>
                       <th><span className="property-ledger-th-label"><BellRing size={14} aria-hidden="true" /> Alerts &amp; Follow-up</span></th>
                       <th><span className="property-ledger-th-label">Actions</span></th>
                     </tr>
@@ -4045,13 +4190,19 @@ export function LandlordSectionWorkspace({
                         PARTIAL: "Partial",
                         UNPAID: "Unpaid",
                         OVERDUE: "Overdue",
+                        NOT_DUE: "Not due",
+                        DUE_TODAY: "Due today",
                         NOT_CHARGED: "Not charged",
                         NO_TENANTS: "No active rent",
                       };
                       const propertyRentStatusType = isMultiUnit
                         ? row.rentStatus
                         : primaryUnit?.rentStatus ?? row.rentStatus;
-                      const propertyRentStatusText = rentStatusLabels[propertyRentStatusType];
+                      const propertyRentStatusText =
+                        propertyRentStatusType === "NOT_DUE"
+                          ? (isMultiUnit ? row.rentStatusDetail : primaryUnit?.rentStatusDetail) ??
+                            rentStatusLabels.NOT_DUE
+                          : rentStatusLabels[propertyRentStatusType];
                       return (
                         <Fragment key={propertyId}>
                           <tr
@@ -4143,7 +4294,7 @@ export function LandlordSectionWorkspace({
                                 <span className="property-ledger-cell-note">Add a unit to get started</span>
                               )}
                             </td>
-                            <td className="property-ledger-money-cell" data-label={`Rent & Payment Status (${currency})`}>
+                            <td className="property-ledger-money-cell" data-label={`Rent & Payment Status · ${rentPeriodLabel(selectedRentPeriod)} (${currency})`}>
                               <strong>
                                 {isMultiUnit
                                   ? `${formatAmount(row.collected, currency)} / ${formatAmount(row.expected, currency)}`
@@ -4154,7 +4305,7 @@ export function LandlordSectionWorkspace({
                               <span
                                 className={`property-ledger-rent-status is-${propertyRentStatusType.toLowerCase().replaceAll("_", "-")}`}
                                 title={propertyRentStatusType === "NOT_CHARGED"
-                                  ? "No non-void rent charge has been created for the current period. This does not mean rent is paid."
+                                  ? `No non-void rent charge has been created for ${rentPeriodLabel(selectedRentPeriod)}. This does not mean rent is paid.`
                                   : undefined}
                               >
                                 {propertyRentStatusType === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
@@ -4332,12 +4483,14 @@ export function LandlordSectionWorkspace({
                                     {unit.leaseEndDate ? ` · Ends ${unit.leaseEndDate.slice(0, 10)}` : ""}
                                   </span>
                                 </td>
-                                <td className="property-ledger-money-cell" data-label={`Rent & Payment Status (${currency})`}>
+                                <td className="property-ledger-money-cell" data-label={`Rent & Payment Status · ${rentPeriodLabel(selectedRentPeriod)} (${currency})`}>
                                   <strong>{formatAmount(unit.rentAmount, currency)}<small> /mo</small></strong>
                                   <span className={`property-ledger-rent-status is-${unit.rentStatus.toLowerCase().replaceAll("_", "-")}`}>
                                     {unit.rentStatus === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
                                     {unit.rentStatus === "PAID" && <Check size={10} aria-hidden="true" />}
-                                    {unitStatusLabel}
+                                    {unit.rentStatus === "NOT_DUE"
+                                      ? unit.rentStatusDetail ?? unitStatusLabel
+                                      : unitStatusLabel}
                                   </span>
                                 </td>
                                 <td data-label="Alerts & Follow-up">
@@ -9322,7 +9475,9 @@ function TenantLeaseOnboardingDialog({
   const [previewReady, setPreviewReady] = useState(false);
   const [agreementStage, setAgreementStage] = useState(0);
   const [autoAdvance, setAutoAdvance] = useState(true);
+  const [editingCompletedRentAmount, setEditingCompletedRentAmount] = useState(false);
   const [editedStage, setEditedStage] = useState<number | null>(null);
+  const suppressAutoAdvanceStageRef = useRef<number | null>(null);
   const [autoAdvanceToast, setAutoAdvanceToast] = useState("");
   const [savedLandlordProfile, setSavedLandlordProfile] = useState<SavedLandlordProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(true);
@@ -9367,9 +9522,18 @@ function TenantLeaseOnboardingDialog({
     : isExistingTenancy
       ? existingUnit ? record(existingUnit) : undefined
       : availableUnits.find((unit) => stringValue(unit.id, "") === values.unitId);
+  function markAgreementStageEdited() {
+    if (suppressAutoAdvanceStageRef.current === agreementStage) {
+      setEditedStage(null);
+      return;
+    }
+    if (getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length) {
+      setEditedStage(agreementStage);
+    }
+  }
   const update = (name: keyof typeof values, value: string) => {
     invalidatePreview();
-    setEditedStage(agreementStage);
+    markAgreementStageEdited();
     setValues((current) => ({
       ...current,
       [name]: value,
@@ -9385,7 +9549,7 @@ function TenantLeaseOnboardingDialog({
   }
   function updateAgreement(name: string, value: string) {
     invalidatePreview();
-    setEditedStage(agreementStage);
+    markAgreementStageEdited();
     setAgreementValues((current) => ({ ...current, [name]: value }));
   }
   const tenantStep = fixedUnitId || isExistingTenancy ? 0 : 1;
@@ -9437,9 +9601,12 @@ function TenantLeaseOnboardingDialog({
       !autoAdvance ||
       step !== agreementStep ||
       editedStage !== agreementStage ||
+      editingCompletedRentAmount ||
+      suppressAutoAdvanceStageRef.current === agreementStage ||
       getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length
     ) return;
     const timer = window.setTimeout(() => {
+      if (suppressAutoAdvanceStageRef.current === agreementStage) return;
       setEditedStage(null);
       setAutoAdvanceToast(`${leaseWizardStageLabels[agreementStage]} complete.`);
       if (agreementStage === leaseWizardStageLabels.length - 1) {
@@ -9465,6 +9632,7 @@ function TenantLeaseOnboardingDialog({
     agreementValues,
     autoAdvance,
     currency,
+    editingCompletedRentAmount,
     editedStage,
     reviewStep,
     step,
@@ -9491,7 +9659,7 @@ function TenantLeaseOnboardingDialog({
       landlordTel: savedLandlordProfile.landlordTel || current.landlordTel,
     }));
     setProfileError("");
-    setEditedStage(agreementStage);
+    markAgreementStageEdited();
   }
 
   function applyKigaliDefaults() {
@@ -9526,7 +9694,7 @@ function TenantLeaseOnboardingDialog({
         ? ""
         : "Save the landlord profile in Organisation settings to auto-fill legal identity details.",
     );
-    setEditedStage(agreementStage);
+    markAgreementStageEdited();
     setAutoAdvanceToast("Standard Kigali terms applied. Review the filled details.");
   }
 
@@ -9535,7 +9703,7 @@ function TenantLeaseOnboardingDialog({
     if (!endDate) return;
     invalidatePreview();
     setValues((current) => ({ ...current, endDate }));
-    setEditedStage(agreementStage);
+    markAgreementStageEdited();
   }
 
   function continueToNextStep() {
@@ -9753,6 +9921,7 @@ function TenantLeaseOnboardingDialog({
           {steps.map((label, index) => (
             <button type="button" key={label} className={index === step ? "is-current" : index < step ? "is-complete" : ""} onClick={() => {
               if (index < step) {
+                suppressAutoAdvanceStageRef.current = null;
                 setStep(index);
                 setEditedStage(null);
                 setError("");
@@ -9835,6 +10004,7 @@ function TenantLeaseOnboardingDialog({
                           aria-controls="lease-wizard-active-stage"
                           className={agreementStage === index ? "is-current" : agreementStage > index ? "is-complete" : ""}
                           onClick={() => {
+                            suppressAutoAdvanceStageRef.current = null;
                             setAgreementStage(index);
                             setEditedStage(null);
                             setAutoAdvanceToast("");
@@ -9860,6 +10030,13 @@ function TenantLeaseOnboardingDialog({
                     id="lease-wizard-active-stage"
                     role="tabpanel"
                     aria-labelledby={`lease-wizard-tab-${agreementStage}`}
+                    onFocusCapture={() => {
+                      if (suppressAutoAdvanceStageRef.current === agreementStage) return;
+                      if (!getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length) {
+                        suppressAutoAdvanceStageRef.current = agreementStage;
+                        setEditedStage(null);
+                      }
+                    }}
                   >
                     <div className="lease-guided-stage-heading">
                       <span>SECTION {agreementStage + 1} OF 4</span>
@@ -9884,7 +10061,24 @@ function TenantLeaseOnboardingDialog({
                         </div>
                         <label className="landlord-field">
                           <span>Monthly rent ({currency}) <i aria-hidden="true">*</i></span>
-                          <input required min="0" step={currency === "RWF" ? "1" : "0.01"} type="number" value={values.rentAmount} onChange={(event) => update("rentAmount", event.target.value)} />
+                          <input
+                            required
+                            min="0"
+                            step={currency === "RWF" ? "1" : "0.01"}
+                            type="number"
+                            value={values.rentAmount}
+                            onFocus={() => {
+                              const stageIsComplete =
+                                !getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length;
+                              setEditingCompletedRentAmount(stageIsComplete);
+                              if (stageIsComplete) {
+                                suppressAutoAdvanceStageRef.current = agreementStage;
+                                setEditedStage(null);
+                              }
+                            }}
+                            onBlur={() => setEditingCompletedRentAmount(false)}
+                            onChange={(event) => update("rentAmount", event.target.value)}
+                          />
                         </label>
                         <label className="landlord-field">
                           <span>Security deposit ({currency}) <i aria-hidden="true">*</i></span>
