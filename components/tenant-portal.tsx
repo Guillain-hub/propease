@@ -531,6 +531,21 @@ export function TenantPortal() {
   const activeInspection = data?.inspections.find((item) => item.id === activeInspectionId) ?? null;
   const manager = tenancy?.property.owner ?? tenancy?.property.propertyOwner ?? null;
   const currentPeriod = new Date().toISOString().slice(0, 7);
+  const payments = tenancy?.payments ?? [];
+  const paymentReports = tenancy?.paymentReports ?? [];
+  const recordedPaymentIds = new Set(payments.map((payment) => payment.id));
+  const paymentReportsForDisplay = paymentReports.filter((report) => {
+    const recordedPaymentPrefix = "Recorded as payment ";
+    if (
+      report.status !== "CONFIRMED" ||
+      !report.managerNote?.startsWith(recordedPaymentPrefix)
+    ) {
+      return true;
+    }
+    return !recordedPaymentIds.has(
+      report.managerNote.slice(recordedPaymentPrefix.length),
+    );
+  });
   const openCharges = (tenancy?.rentCharges ?? []).filter(
     (item) => item.status !== "VOID" && Number(item.balance) > 0,
   );
@@ -558,13 +573,13 @@ export function TenantPortal() {
       label: `${requestTitle(item)} · ${statusLabel(item.status)}`,
       icon: Wrench,
     })),
-    ...(tenancy?.payments ?? []).map((item) => ({
+    ...payments.map((item) => ({
       id: item.id,
       date: item.receivedAt,
       label: `${item.reversedAt ? "Payment reversed" : "Rent payment recorded"} (${amount(item.amount, currency)})`,
       icon: Banknote,
     })),
-    ...(tenancy?.paymentReports ?? []).map((item) => ({
+    ...paymentReportsForDisplay.map((item) => ({
       id: item.id,
       date: item.createdAt,
       label: `Payment report ${statusLabel(item.status).toLowerCase()} (${amount(item.amount, currency)})`,
@@ -580,9 +595,8 @@ export function TenantPortal() {
   );
   const hasPendingPaymentReview = (tenancy?.paymentReports ?? []).some((item) => item.status === "PENDING");
   const hasNextStep = awaitingSignOff.length > 0 || (outstandingBalance > 0 && !hasPendingPaymentReview);
-  const reports = tenancy?.paymentReports ?? [];
   const paymentHistoryRows = [
-    ...(tenancy?.payments ?? []).map((payment) => ({
+    ...payments.map((payment) => ({
       id: `payment-${payment.id}`,
       period: payment.allocations.map((item) => rentPeriodLabel(item.rentCharge.period)).join(", ") || "Rent payment",
       reference: payment.reference ? `Ref: ${payment.reference}` : "Manager-recorded payment",
@@ -594,7 +608,7 @@ export function TenantPortal() {
       fileName: payment.proofFile?.fileName ?? null,
       receiptPaymentId: payment.reversedAt ? null : payment.id,
     })),
-    ...reports.map((report) => ({
+    ...paymentReportsForDisplay.map((report) => ({
       id: `report-${report.id}`,
       period: rentPeriodLabel(report.rentPeriod),
       reference: report.reference ? `Ref: ${report.reference}` : "Tenant payment report",
@@ -613,7 +627,7 @@ export function TenantPortal() {
   const daysUntilDue = Number.isFinite(dueDateValue)
     ? Math.ceil((dueDateValue - Date.now()) / (24 * 60 * 60 * 1000))
     : null;
-  const existingPaymentReportForPeriod = reports.find(
+  const existingPaymentReportForPeriod = paymentReports.find(
     (report) =>
       report.rentPeriod === paymentReportPeriod &&
       report.status !== "REJECTED",
@@ -779,7 +793,7 @@ export function TenantPortal() {
     if (!tenancy || busy) return;
     const form = new FormData(event.currentTarget);
     const rentPeriod = String(form.get("rentPeriod") ?? "");
-    if (reports.some(
+    if (paymentReports.some(
       (report) =>
         report.rentPeriod === rentPeriod &&
         report.status !== "REJECTED",
@@ -1155,7 +1169,7 @@ export function TenantPortal() {
           <div className="tenant-portal-header-actions">
             <button type="button" className="tenant-portal-icon-button" aria-label="Notifications" onClick={() => setSuccess("Your recent updates are shown in Recent Activity.")}>
               <Bell size={17} />
-              {(data.requests.some((request) => request.activities.length > 0) || reports.some((report) => report.status === "PENDING")) && <i />}
+              {(data.requests.some((request) => request.activities.length > 0) || paymentReports.some((report) => report.status === "PENDING")) && <i />}
             </button>
             <button type="button" className="tenant-portal-icon-button" aria-label="Account settings" title="Account settings" onClick={openSettings}>
               <Settings size={17} />

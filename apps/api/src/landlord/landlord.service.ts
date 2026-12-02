@@ -4552,7 +4552,7 @@ export class LandlordService {
         tenant: existing.tenant,
         unit: existing.unit,
       };
-    });
+    }, { maxWait: 10_000, timeout: 20_000 });
     if (request.shouldNotifyTenant && request.tenant) {
       await this.notifyTenantMaintenanceUpdate(requestId, request.tenant.email, {
         tenantName: request.tenant.legalName,
@@ -5372,26 +5372,36 @@ export class LandlordService {
     if (role !== MembershipRole.OWNER && role !== MembershipRole.ADMIN) {
       throw new ForbiddenException('Only organisation owners and admins can update settings');
     }
+    const updateData: Prisma.OrganisationUpdateInput = {};
+    if (input.name !== undefined) updateData.name = input.name.trim();
+    if (input.country !== undefined) updateData.country = input.country;
+    if (input.currency !== undefined) updateData.currency = input.currency;
+    if (input.landlordLegalName !== undefined) {
+      updateData.landlordLegalName = input.landlordLegalName?.trim() || null;
+    }
+    if (input.landlordId !== undefined) {
+      updateData.landlordId = input.landlordId?.trim() || null;
+    }
+    if (input.landlordIdPlace !== undefined) {
+      updateData.landlordIdPlace = input.landlordIdPlace?.trim() || null;
+    }
+    if (input.landlordTel !== undefined) {
+      updateData.landlordTel = input.landlordTel?.trim() || null;
+    }
+    if (!Object.keys(updateData).length) {
+      throw new BadRequestException('At least one setting must be provided');
+    }
+    const includesOrganisationDetails =
+      input.name !== undefined ||
+      input.country !== undefined ||
+      input.currency !== undefined;
+    const action = includesOrganisationDetails
+      ? 'organisation.settings_updated'
+      : 'organisation.landlord_profile_updated';
     const organisation = await this.prisma.$transaction(async (transaction) => {
       const updated = await transaction.organisation.update({
         where: { id: organisationId },
-        data: {
-          name: input.name.trim(),
-          country: input.country,
-          currency: input.currency,
-          ...(input.landlordLegalName !== undefined
-            ? { landlordLegalName: input.landlordLegalName?.trim() || null }
-            : {}),
-          ...(input.landlordId !== undefined
-            ? { landlordId: input.landlordId?.trim() || null }
-            : {}),
-          ...(input.landlordIdPlace !== undefined
-            ? { landlordIdPlace: input.landlordIdPlace?.trim() || null }
-            : {}),
-          ...(input.landlordTel !== undefined
-            ? { landlordTel: input.landlordTel?.trim() || null }
-            : {}),
-        },
+        data: updateData,
         select: {
           id: true,
           name: true,
@@ -5404,7 +5414,15 @@ export class LandlordService {
           landlordTel: true,
         },
       });
-      await addAudit(transaction, organisationId, userId, 'organisation.settings_updated', 'organisation', organisationId);
+      await addAudit(
+        transaction,
+        organisationId,
+        userId,
+        action,
+        'organisation',
+        organisationId,
+        { fields: Object.keys(updateData) },
+      );
       return updated;
     });
     return { organisation };

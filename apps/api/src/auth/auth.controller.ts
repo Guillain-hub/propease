@@ -24,6 +24,7 @@ import { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { GoogleAuthStartDto } from './dto/google-auth-start.dto.js';
 import { ChangePasswordDto } from './dto/change-password.dto.js';
+import { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { RequestEmailLoginCodeDto } from './dto/request-email-login-code.dto.js';
 import { VerifyEmailLoginCodeDto } from './dto/verify-email-login-code.dto.js';
 import type { AccessTokenClaims } from './auth.types.js';
@@ -274,6 +275,16 @@ export class AuthController {
     @CurrentUser() user: AccessTokenClaims,
   ): Promise<{ user: AuthAccountProfile }> {
     return { user: await this.auth.getUser(user.sub) };
+  }
+
+  @Patch('profile')
+  @UseGuards(JwtAccessGuard)
+  @Throttle({ default: { limit: 6, ttl: 60_000 } })
+  updateProfile(
+    @CurrentUser() user: AccessTokenClaims,
+    @Body() input: UpdateAccountProfileDto,
+  ) {
+    return this.auth.updateAccountProfile(user.sub, input);
   }
 
   @Patch('password')

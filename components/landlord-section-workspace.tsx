@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Activity,
   ArrowDownToLine,
   Bath,
   Banknote,
@@ -20,6 +21,7 @@ import {
   ChevronRight,
   Droplets,
   Eye,
+  EyeOff,
   FileText,
   Home,
   Info,
@@ -542,6 +544,18 @@ function dateLabel(value: unknown): string {
     : new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(parsed);
 }
 
+function auditActionLabel(value: unknown): string {
+  const action = stringValue(value, "Activity");
+  const knownLabels: Record<string, string> = {
+    "account.profile_updated": "Profile updated",
+    "account.password_updated": "Password updated",
+    "organisation.settings_updated": "Organisation settings updated",
+    "organisation.landlord_profile_updated": "Landlord profile updated",
+  };
+  return knownLabels[action] ??
+    action.replace(/[._-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
 type LeaseWizardValues = {
   startDate: string;
   endDate: string;
@@ -877,6 +891,16 @@ export function LandlordSectionWorkspace({
   const router = useRouter();
   const [data, setData] = useState<ValueRecord>({});
   const [form, setForm] = useState<Record<string, string>>({});
+  const [accountProfile, setAccountProfile] = useState<ValueRecord>({});
+  const [profileForm, setProfileForm] = useState({ name: "", email: "", phone: "" });
+  const [passwordForm, setPasswordForm] = useState({
+    currentPassword: "",
+    newPassword: "",
+    confirmPassword: "",
+  });
+  const [showSettingsPasswords, setShowSettingsPasswords] = useState(false);
+  const [passwordValidationError, setPasswordValidationError] = useState<string | null>(null);
+  const [auditSearch, setAuditSearch] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [paymentReviewStep, setPaymentReviewStep] = useState<0 | 1>(0);
@@ -1196,8 +1220,8 @@ export function LandlordSectionWorkspace({
         Settings: [["settings", "settings"]],
       };
       const entries = endpoints[section];
-      const results: Array<readonly [string, unknown]> = (
-        await Promise.all(
+      const [fetchedResults, accountResponse] = await Promise.all([
+        Promise.all(
           entries.map(async ([path, key, collection]) => {
             const value = await apiRequest<ValueRecord>(
               `${base}${path ? `/${path}` : ""}`,
@@ -1210,8 +1234,12 @@ export function LandlordSectionWorkspace({
             }
             return fetched;
           }),
-        )
-      ).flat();
+        ),
+        section === "Settings"
+          ? apiRequest<{ user: ValueRecord }>("/auth/me")
+          : Promise.resolve(null),
+      ]);
+      const results: Array<readonly [string, unknown]> = fetchedResults.flat();
       if (signal.aborted) return;
       const next = propertyScopedData(
         section,
@@ -1224,6 +1252,13 @@ export function LandlordSectionWorkspace({
       if (section === "Settings") {
         const organisation = record(next.settings).organisation;
         const settings = record(organisation);
+        const account = record(accountResponse?.user);
+        setAccountProfile(account);
+        setProfileForm({
+          name: stringValue(account.name, ""),
+          email: stringValue(account.email, ""),
+          phone: stringValue(account.phone, ""),
+        });
         setForm({
           name: stringValue(settings.name, ""),
           country: stringValue(settings.country, "RW"),
@@ -3435,6 +3470,150 @@ export function LandlordSectionWorkspace({
       : section === "Rent & Deposits" || section === "Expenses" || section === "Utilities"
         ? canManageFinancialRecords
         : canManageRecords;
+  const canManageSettings = ["OWNER", "ADMIN"].includes(role);
+  const settingsAuditLogs = rowsFor(record(data.settings), "auditLogs");
+  const filteredSettingsAuditLogs = settingsAuditLogs.filter((log) => {
+    const actor = record(log.user);
+    const searchable = [
+      log.action,
+      log.entityType,
+      log.entityId,
+      actor.name,
+      actor.email,
+      log.createdAt,
+    ].map((value) => stringValue(value, "")).join(" ").toLowerCase();
+    return searchable.includes(auditSearch.trim().toLowerCase());
+  });
+  const passwordValidationMessage = passwordValidationError ??
+    (passwordForm.newPassword && passwordForm.newPassword.length < 8
+      ? "New password must contain at least 8 characters."
+      : passwordForm.confirmPassword &&
+          passwordForm.newPassword !== passwordForm.confirmPassword
+        ? "New password and confirmation do not match."
+        : null);
+  async function saveAccountProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const result = await apiRequest<{ message?: string }>("/auth/profile", {
+        method: "PATCH",
+        body: JSON.stringify(profileForm),
+      });
+      setAccountProfile((current) => ({ ...current, ...profileForm }));
+      setSuccess(result.message ?? "Profile saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your profile could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function savePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (passwordForm.newPassword.length < 8) {
+      setPasswordValidationError("New password must contain at least 8 characters.");
+      return;
+    }
+    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
+      setPasswordValidationError("New password and confirmation do not match.");
+      return;
+    }
+    setPasswordValidationError(null);
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const result = await apiRequest<{ message?: string }>("/auth/password", {
+        method: "PATCH",
+        body: JSON.stringify({
+          currentPassword: passwordForm.currentPassword,
+          newPassword: passwordForm.newPassword,
+        }),
+      });
+      setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
+      setSuccess(result.message ?? "Password updated successfully");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your password could not be updated.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function saveOrganisationSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiRequest(`${base}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: form.name,
+          country: form.country,
+          currency: form.currency,
+        }),
+      });
+      setSuccess("Organisation settings saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Organisation settings could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function saveLandlordProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiRequest(`${base}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          landlordLegalName: form.landlordLegalName,
+          landlordId: form.landlordId,
+          landlordIdPlace: form.landlordIdPlace,
+          landlordTel: form.landlordTel,
+        }),
+      });
+      setSuccess("Landlord profile saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "The landlord profile could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
   const canCreateCurrentRecord =
     canManageCurrentRecords &&
     (section !== "Properties" ||
@@ -3647,7 +3826,28 @@ export function LandlordSectionWorkspace({
     <div
       className={`landlord-section${section === "Properties" ? " is-properties-section" : ""}${propertyAction?.type === "manage-property" || propertyAction?.type === "manage" ? " is-property-action-page" : ""}`}
     >
-      {(section !== "Properties" || propertyView !== "properties") && (
+      {section === "Settings" && (
+        <header className="settings-page-header">
+          <div className="settings-page-header-copy">
+            <span className="settings-workspace-badge">
+              <i aria-hidden="true" />
+              PropEase
+            </span>
+            <h1>Settings</h1>
+            <p>Manage your profile, password, and workspace preferences</p>
+          </div>
+          <button
+            className="settings-refresh-button"
+            type="button"
+            onClick={() => setRefreshKey((key) => key + 1)}
+            disabled={loading}
+          >
+            <RefreshCw size={15} aria-hidden="true" />
+            Refresh
+          </button>
+        </header>
+      )}
+      {section !== "Settings" && (section !== "Properties" || propertyView !== "properties") && (
       <div className="dashboard-heading-row">
         <div>
           {section !== "Team" && (
@@ -3724,7 +3924,7 @@ export function LandlordSectionWorkspace({
       {loadError && <div className="landlord-alert is-error" role="alert">{loadError}</div>}
       {(error || success) && (
         <div
-          className={`landlord-alert landlord-feedback-toast ${error ? "is-error" : "is-success"}`}
+          className={`landlord-alert landlord-feedback-toast${section === "Settings" && !error ? " is-settings-toast" : ""} ${error ? "is-error" : "is-success"}`}
           role={error ? "alert" : "status"}
         >
           {success && <Check size={16} aria-hidden="true" />}
@@ -4645,25 +4845,344 @@ export function LandlordSectionWorkspace({
           onSubmitPayment={submitSubscriptionPayment}
         />
       ) : section === "Settings" ? (
-        <section className="landlord-panel">
-          <div className="landlord-panel-heading"><div><h2>Organisation profile</h2><p>These details are shared across this workspace.</p></div></div>
-          <Form fields={[
-            { name: "name", label: "Organisation name", required: true },
-            { name: "country", label: "Country code (ISO 3166-1 alpha-2)", required: true },
-            { name: "currency", label: "Currency code (ISO 4217)", required: true },
-          ]} values={form} onChange={updateField} onSubmit={submit} canEdit={canManageCurrentRecords} saving={saving} submitLabel="Save settings" organisationId={organisationId} />
-          <div className="landlord-panel-heading landlord-subheading">
-            <div><h2>Saved landlord agreement profile</h2><p>Used to prefill the landlord identity details in lease agreements.</p></div>
+        <div className="settings-page-content">
+          <div className="settings-top-grid">
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>User profile</h2>
+                  <p>Your personal account details.</p>
+                </div>
+              </div>
+              <div className="settings-profile-summary">
+                <span className="settings-profile-avatar" aria-hidden="true">
+                  {stringValue(accountProfile.name, "User")
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .map((part) => part.charAt(0).toUpperCase())
+                    .join("") || "U"}
+                </span>
+                <div>
+                  <strong>{stringValue(accountProfile.name, "Account name")}</strong>
+                  <span>{role.replace(/_/g, " ")}</span>
+                  <small>{stringValue(accountProfile.email, "Email address")}</small>
+                </div>
+              </div>
+              <form className="settings-form" onSubmit={saveAccountProfile}>
+                <div className="settings-fields-grid">
+                  <label className="settings-field">
+                    <span>Full name</span>
+                    <input
+                      autoComplete="name"
+                      disabled={saving || loading}
+                      maxLength={160}
+                      minLength={2}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, name: event.target.value }))}
+                      required
+                      value={profileForm.name}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Email address</span>
+                    <input
+                      autoComplete="email"
+                      disabled={saving || loading}
+                      maxLength={320}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, email: event.target.value }))}
+                      required
+                      type="email"
+                      value={profileForm.email}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Phone number</span>
+                    <input
+                      autoComplete="tel"
+                      disabled={saving || loading}
+                      maxLength={32}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, phone: event.target.value }))}
+                      type="tel"
+                      value={profileForm.phone}
+                    />
+                  </label>
+                </div>
+                <div className="settings-form-actions">
+                  <button className="settings-primary-button" disabled={saving || loading} type="submit">
+                    <Check size={16} aria-hidden="true" />
+                    Save profile
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><ShieldCheck size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Change password</h2>
+                  <p>Use at least 8 characters for your new password.</p>
+                </div>
+                <button
+                  aria-pressed={showSettingsPasswords}
+                  className="settings-password-toggle"
+                  onClick={() => setShowSettingsPasswords((visible) => !visible)}
+                  type="button"
+                >
+                  {showSettingsPasswords
+                    ? <EyeOff size={15} aria-hidden="true" />
+                    : <Eye size={15} aria-hidden="true" />}
+                  {showSettingsPasswords ? "Hide" : "Show"}
+                </button>
+              </div>
+              <form className="settings-form" onSubmit={savePassword}>
+                <div className="settings-password-fields">
+                  <label className="settings-field">
+                    <span>Current password</span>
+                    <input
+                      autoComplete="current-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      onChange={(event) => setPasswordForm((current) => ({ ...current, currentPassword: event.target.value }))}
+                      required
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.currentPassword}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>New password</span>
+                    <input
+                      autoComplete="new-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      minLength={8}
+                      onChange={(event) => {
+                        setPasswordValidationError(null);
+                        setPasswordForm((current) => ({ ...current, newPassword: event.target.value }));
+                      }}
+                      required
+                      aria-invalid={Boolean(passwordValidationMessage)}
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.newPassword}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Confirm password</span>
+                    <input
+                      autoComplete="new-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      minLength={8}
+                      onChange={(event) => {
+                        setPasswordValidationError(null);
+                        setPasswordForm((current) => ({ ...current, confirmPassword: event.target.value }));
+                      }}
+                      required
+                      aria-invalid={Boolean(passwordValidationMessage)}
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.confirmPassword}
+                    />
+                  </label>
+                </div>
+                {passwordValidationMessage && (
+                  <p className="settings-inline-error" role="alert">{passwordValidationMessage}</p>
+                )}
+                <div className="settings-form-actions">
+                  <button className="settings-primary-button" disabled={saving || loading} type="submit">
+                    <Check size={16} aria-hidden="true" />
+                    Update password
+                  </button>
+                </div>
+              </form>
+            </section>
           </div>
-          <Form fields={[
-            { name: "landlordLegalName", label: "Landlord's full legal name" },
-            { name: "landlordId", label: "Landlord ID or passport number" },
-            { name: "landlordIdPlace", label: "ID or passport place of issue" },
-            { name: "landlordTel", label: "Landlord telephone" },
-          ]} values={form} onChange={updateField} onSubmit={submit} canEdit={canManageCurrentRecords} saving={saving} submitLabel="Save landlord profile" organisationId={organisationId} />
-          <div className="landlord-panel-heading landlord-subheading"><div><h2>Recent audit activity</h2><p>Recent access and data changes in this organisation.</p></div></div>
-          <RecordList rows={rowsFor(record(data.settings), "auditLogs")} currency={currency} section={section} />
-        </section>
+
+          <section className="settings-card">
+            <div className="settings-card-heading">
+              <span className="settings-card-icon"><Building2 size={18} aria-hidden="true" /></span>
+              <div>
+                <h2>Organisation profile</h2>
+                <p>These details are shared across this workspace.</p>
+              </div>
+            </div>
+            <form className="settings-form" onSubmit={saveOrganisationSettings}>
+              <div className="settings-fields-grid is-three-columns">
+                <label className="settings-field">
+                  <span>Organisation name <i aria-hidden="true">*</i></span>
+                  <input
+                    autoComplete="organization"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={180}
+                    minLength={2}
+                    onChange={(event) => updateField("name", event.target.value)}
+                    required
+                    value={form.name ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Country code (ISO 3166-1 alpha-2) <i aria-hidden="true">*</i></span>
+                  <input
+                    autoCapitalize="characters"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={2}
+                    onChange={(event) => updateField("country", event.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2))}
+                    pattern="[A-Z]{2}"
+                    placeholder="RW"
+                    required
+                    value={form.country ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Currency code (ISO 4217) <i aria-hidden="true">*</i></span>
+                  <input
+                    autoCapitalize="characters"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={3}
+                    onChange={(event) => updateField("currency", event.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3))}
+                    pattern="[A-Z]{3}"
+                    placeholder="RWF"
+                    required
+                    value={form.currency ?? ""}
+                  />
+                </label>
+              </div>
+              {!canManageSettings && (
+                <p className="settings-help-text">Only workspace owners and admins can update organisation settings.</p>
+              )}
+              <div className="settings-form-actions">
+                <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
+                  <Check size={16} aria-hidden="true" />
+                  Save settings
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-heading">
+              <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+              <div>
+                <h2>Saved landlord agreement profile</h2>
+                <p>Used to prefill landlord identity details in lease agreements.</p>
+              </div>
+            </div>
+            <form className="settings-form" onSubmit={saveLandlordProfile}>
+              <div className="settings-fields-grid is-four-columns">
+                <label className="settings-field">
+                  <span>Landlord's full legal name</span>
+                  <input
+                    autoComplete="name"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={180}
+                    onChange={(event) => updateField("landlordLegalName", event.target.value)}
+                    value={form.landlordLegalName ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Landlord ID or passport number</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={80}
+                    onChange={(event) => updateField("landlordId", event.target.value)}
+                    value={form.landlordId ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>ID or passport place of issue</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={120}
+                    onChange={(event) => updateField("landlordIdPlace", event.target.value)}
+                    value={form.landlordIdPlace ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Landlord telephone</span>
+                  <input
+                    autoComplete="tel"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={32}
+                    onChange={(event) => updateField("landlordTel", event.target.value)}
+                    type="tel"
+                    value={form.landlordTel ?? ""}
+                  />
+                </label>
+              </div>
+              <div className="settings-form-actions">
+                <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
+                  <Check size={16} aria-hidden="true" />
+                  Save landlord profile
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="settings-card settings-audit-card">
+            <div className="settings-audit-heading">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><Activity size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Recent audit activity</h2>
+                  <p>Recent access and data changes in this organisation.</p>
+                </div>
+              </div>
+              <label className="settings-audit-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  aria-label="Filter activity"
+                  onChange={(event) => setAuditSearch(event.target.value)}
+                  placeholder="Filter activity..."
+                  type="search"
+                  value={auditSearch}
+                />
+              </label>
+            </div>
+            <div className="settings-audit-table-wrap">
+              <table className="settings-audit-table">
+                <thead>
+                  <tr><th scope="col">ACTIVITY</th><th scope="col">DETAILS</th></tr>
+                </thead>
+                <tbody>
+                  {filteredSettingsAuditLogs.map((log) => {
+                    const actor = record(log.user);
+                    const actorName = stringValue(actor.name, stringValue(actor.email, "System"));
+                    const actorEmail = stringValue(actor.email, "");
+                    const entityType = stringValue(log.entityType, "record");
+                    const entityId = stringValue(log.entityId, "");
+                    const entityLabel = entityType === "organisation"
+                      ? "Workspace"
+                      : entityType === "user"
+                        ? "Account"
+                        : `${auditActionLabel(entityType)}${entityId ? ` · ${entityId.slice(0, 8)}` : ""}`;
+                    return (
+                      <tr key={stringValue(log.id, `${log.action}-${log.createdAt}`)}>
+                        <td>
+                          <div className="settings-audit-event">
+                            <span className="settings-audit-icon"><Activity size={16} aria-hidden="true" /></span>
+                            <span>
+                              <strong>{auditActionLabel(log.action)}</strong>
+                              <small>{entityLabel} · {actorName}{actorEmail && actorEmail !== actorName ? ` (${actorEmail})` : ""}</small>
+                            </span>
+                          </div>
+                        </td>
+                        <td><span className="settings-audit-date">Date: {dateLabel(log.createdAt)}</span></td>
+                      </tr>
+                    );
+                  })}
+                  {!filteredSettingsAuditLogs.length && (
+                    <tr>
+                      <td className="settings-audit-empty" colSpan={2}>
+                        {auditSearch ? "No activity matches your filter." : "No audit activity yet."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       ) : (
         <div className={`landlord-workspace-grid${unitDetailsOnly ? " is-unit-details-only" : ""}`}>
           <section className="landlord-panel landlord-records-panel">
