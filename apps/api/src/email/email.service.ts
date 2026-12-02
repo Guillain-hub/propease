@@ -1,6 +1,5 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import nodemailer from 'nodemailer';
 
 @Injectable()
 export class EmailService {
@@ -12,46 +11,38 @@ export class EmailService {
     text: string,
     html?: string,
   ): Promise<void> {
-    const host = this.config.get<string>('SMTP_HOST')?.trim();
-    const portValue = this.config.get<string>('SMTP_PORT')?.trim() || '587';
-    const port = Number(portValue);
-    const username = this.config.get<string>('SMTP_USERNAME')?.trim();
-    const password = this.config.get<string>('SMTP_PASSWORD');
+    const apiKey = this.config.get<string>('RESEND_API_KEY')?.trim();
     const sender = this.config.get<string>('EMAIL_FROM_ADDRESS')?.trim();
 
-    if (!host || !username || !password || !sender) {
+    if (!apiKey || !sender) {
       throw new Error(
-        'SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, and EMAIL_FROM_ADDRESS must be configured',
+        'RESEND_API_KEY and EMAIL_FROM_ADDRESS must be configured',
       );
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('SMTP_PORT must be an integer between 1 and 65535');
-    }
 
-    const secure =
-      this.config.get<string>('SMTP_SECURE')?.trim().toLowerCase() === 'true' ||
-      port === 465;
-    const transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure,
-      requireTLS: !secure,
-      auth: { user: username, pass: password },
-      connectionTimeout: 10_000,
-      greetingTimeout: 10_000,
-      socketTimeout: 15_000,
-    });
-
-    try {
-      await transporter.sendMail({
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
         from: sender,
         to,
         subject,
         text,
         ...(html ? { html } : {}),
-      });
-    } finally {
-      transporter.close();
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!response.ok) {
+      const error = (await response.json()) as { message?: unknown };
+      const detail =
+        typeof error.message === 'string' ? `: ${error.message}` : '';
+      throw new Error(
+        `Resend email API request failed with HTTP ${response.status}${detail}`,
+      );
     }
   }
 }

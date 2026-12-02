@@ -1,64 +1,78 @@
 import { ConfigService } from '@nestjs/config';
-import nodemailer from 'nodemailer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EmailService } from './email.service.js';
-
-vi.mock('nodemailer', () => ({
-  default: { createTransport: vi.fn() },
-}));
 
 describe('EmailService', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('sends email using authenticated SMTP with transport security', async () => {
-    const sendMail = vi.fn().mockResolvedValue({});
-    const close = vi.fn();
-    vi.mocked(nodemailer.createTransport).mockReturnValue({
-      sendMail,
-      close,
-    } as unknown as ReturnType<typeof nodemailer.createTransport>);
+  it('sends email through the Resend API', async () => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
     const config = {
       get: (key: string) =>
         ({
-          SMTP_HOST: 'smtp.example.com',
-          SMTP_PORT: '587',
-          SMTP_SECURE: 'false',
-          SMTP_USERNAME: 'smtp-user',
-          SMTP_PASSWORD: 'smtp-password',
+          RESEND_API_KEY: 'resend-api-key',
           EMAIL_FROM_ADDRESS: 'security@example.com',
         })[key],
     };
     const service = new EmailService(config as ConfigService);
 
-    await service.send('person@example.com', 'Subject', 'Message');
-
-    expect(nodemailer.createTransport).toHaveBeenCalledWith(
-      expect.objectContaining({
-        host: 'smtp.example.com',
-        port: 587,
-        secure: false,
-        requireTLS: true,
-        auth: { user: 'smtp-user', pass: 'smtp-password' },
-      }),
+    await service.send(
+      'person@example.com',
+      'Subject',
+      'Message',
+      '<p>Message</p>',
     );
-    expect(sendMail).toHaveBeenCalledWith({
-      from: 'security@example.com',
-      to: 'person@example.com',
-      subject: 'Subject',
-      text: 'Message',
+
+    expect(fetch).toHaveBeenCalledWith('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer resend-api-key',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: 'security@example.com',
+        to: 'person@example.com',
+        subject: 'Subject',
+        text: 'Message',
+        html: '<p>Message</p>',
+      }),
+      signal: expect.any(AbortSignal),
     });
-    expect(close).toHaveBeenCalledOnce();
   });
 
-  it('fails explicitly when SMTP settings are incomplete', async () => {
+  it('fails explicitly when Resend settings are incomplete', async () => {
     const service = new EmailService({
       get: () => undefined,
     } as ConfigService);
 
     await expect(
       service.send('person@example.com', 'Subject', 'Message'),
-    ).rejects.toThrow(/SMTP_HOST.*must be configured/);
+    ).rejects.toThrow(/RESEND_API_KEY.*must be configured/);
+  });
+
+  it('surfaces Resend API failures', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ message: 'Invalid API key' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const service = new EmailService({
+      get: (key: string) =>
+        ({
+          RESEND_API_KEY: 'invalid-key',
+          EMAIL_FROM_ADDRESS: 'security@example.com',
+        })[key],
+    } as ConfigService);
+
+    await expect(
+      service.send('person@example.com', 'Subject', 'Message'),
+    ).rejects.toThrow(
+      'Resend email API request failed with HTTP 401: Invalid API key',
+    );
   });
 });

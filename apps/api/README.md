@@ -64,7 +64,7 @@ after changing `APP_ORIGINS`.
   throttling are enabled.
 - Private S3 uploads/downloads use short-lived signed URLs; uploads are checked
   against their declared size and content type before becoming available.
-- BullMQ retries queued transactional email through the configured SMTP server, and a reusable
+- BullMQ retries queued transactional email through the configured Resend API, and a reusable
   server-side PDF service is available to domain modules.
 - BullMQ generates monthly rent charges idempotently, marks unpaid charges
   overdue, and queues deduplicated email reminders three days before rent is due.
@@ -159,13 +159,13 @@ Subscription payment proof is collected, but plan activation still requires an
 administrator verification workflow that is not part of this landlord API.
 Tenant-facing workflows and live payment processing are also outside this
 implementation.
-Password recovery uses a one-hour, single-use token sent through SMTP. Team
+Password recovery uses a one-hour, single-use token sent through Resend. Team
 invitations can be sent to people who do not yet have an account; their
 seven-day, single-use registration link adds them directly to the invited
 organisation. Invitations to existing users link them to sign in and accept
-the pending invitation. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`,
-`SMTP_USERNAME`, `SMTP_PASSWORD`, and `EMAIL_FROM_ADDRESS` in the private API
-environment. Set `WEB_APP_URL` to the deployed frontend's public origin so
+the pending invitation. Set `RESEND_API_KEY` and `EMAIL_FROM_ADDRESS` in the
+private API environment. Verify the sender domain with Resend before sending
+production email. Set `WEB_APP_URL` to the deployed frontend's public origin so
 email links return to the correct app. The reset flow returns a generic
 response regardless of whether an account exists, stores only a hash of the
 token, and revokes existing sessions when the password changes.
@@ -181,12 +181,12 @@ Email/password sign-in remains available as a fallback.
 ## Environment
 
 `DATABASE_URL`, `JWT_ACCESS_SECRET`, and `JWT_REFRESH_SECRET` are required.
-`APP_ORIGINS` is a comma-separated allowlist for the web application. SMTP
-credentials belong only in the private environment and must not be committed.
-Configure `S3_BUCKET` as a private bucket with
+`APP_ORIGINS` is a comma-separated allowlist for the web application. The
+Resend API key belongs only in the private environment and must not be
+committed. Configure `S3_BUCKET` as a private bucket with
 block-public-access enabled and a CORS policy allowing the web app to `PUT`
-objects with the signed `Content-Type` header. The SMTP sender address must be
-authorized by your email provider.
+objects with the signed `Content-Type` header. The email sender address must
+be verified by Resend.
 
 When connecting to Supabase from an IPv4-only network, use the project's
 session pooler connection details rather than its direct database host. Set

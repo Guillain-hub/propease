@@ -5091,7 +5091,7 @@ export class LandlordService {
           error instanceof Error ? error.stack : undefined,
         );
         throw new ServiceUnavailableException(
-          'The invitation was saved, but its email could not be sent. Check SMTP settings and retry the invitation.',
+          'The invitation was saved, but its email could not be sent. Check email delivery settings and retry the invitation.',
         );
       }
       return { invitation: { id: invitation.id, email, role: input.role } };
@@ -5151,7 +5151,7 @@ export class LandlordService {
         error instanceof Error ? error.stack : undefined,
       );
       throw new ServiceUnavailableException(
-        'The invitation was saved, but its email could not be sent. Check SMTP settings and retry the invitation.',
+        'The invitation was saved, but its email could not be sent. Check email delivery settings and retry the invitation.',
       );
     }
     return { member };
