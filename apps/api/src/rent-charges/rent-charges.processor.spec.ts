@@ -1,4 +1,4 @@
-import { LeaseStatus, TenancyStatus, UnitStatus } from '@prisma/client';
+import { LeaseStatus, Prisma, TenancyStatus, UnitStatus } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import type { Job } from 'bullmq';
 import { PrismaService } from '../database/prisma.service.js';
@@ -31,40 +31,45 @@ describe('rent charge date helpers', () => {
     );
   });
 
-  it('generates monthly charges on the lease start day', async () => {
+  function chargeGenerationHarness(lease: Record<string, unknown>) {
+    const transaction = {
+      rentCharge: {
+        create: vi.fn().mockResolvedValue({ id: 'charge-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          balance: { lte: vi.fn().mockReturnValue(false) },
+          status: 'PENDING',
+          tenancy: { id: 'tenancy-1', tenantId: 'tenant-1' },
+        }),
+      },
+      auditLog: { create: vi.fn().mockResolvedValue({}) },
+      payment: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const prisma = {
+      lease: {
+        findMany: vi.fn().mockResolvedValue([{
+          tenancyId: 'tenancy-1',
+          rentAmount: 1000,
+          tenancy: { property: { organisationId: 'organisation-1' } },
+          ...lease,
+        }]),
+      },
+      $transaction: vi.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+        callback(transaction),
+      ),
+    };
+    const processor = new RentChargesProcessor(
+      prisma as unknown as PrismaService,
+      {} as NotificationsService,
+    );
+    return { processor, prisma, transaction };
+  }
+
+  it('generates monthly charges on the lease due day', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-01T00:00:00.000Z'));
 
     try {
-      const transaction = {
-        rentCharge: {
-          create: vi.fn().mockResolvedValue({ id: 'charge-1' }),
-          findUniqueOrThrow: vi.fn().mockResolvedValue({
-            balance: { lte: vi.fn().mockReturnValue(false) },
-            status: 'PENDING',
-            tenancy: { id: 'tenancy-1', tenantId: 'tenant-1' },
-          }),
-        },
-        auditLog: { create: vi.fn().mockResolvedValue({}) },
-        payment: { findMany: vi.fn().mockResolvedValue([]) },
-      };
-      const prisma = {
-        lease: {
-          findMany: vi.fn().mockResolvedValue([{
-            tenancyId: 'tenancy-1',
-            startDate: new Date('2026-11-19T00:00:00.000Z'),
-            rentAmount: 1000,
-            tenancy: { property: { organisationId: 'organisation-1' } },
-          }]),
-        },
-        $transaction: vi.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
-          callback(transaction),
-        ),
-      };
-      const processor = new RentChargesProcessor(
-        prisma as unknown as PrismaService,
-        {} as NotificationsService,
-      );
+      const { processor, transaction } = chargeGenerationHarness({ dueDay: 19 });
 
       await processor.process({ name: 'generate-monthly-rent-charges' } as Job);
 
@@ -79,6 +84,52 @@ describe('rent charge date helpers', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('uses the agreed due day even when it differs from the lease start day', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T00:00:00.000Z'));
+
+    try {
+      // Lease started on the 19th but the agreement says rent is due on the 5th.
+      const { processor, transaction } = chargeGenerationHarness({
+        startDate: new Date('2026-11-19T00:00:00.000Z'),
+        dueDay: 5,
+      });
+
+      await processor.process({ name: 'generate-monthly-rent-charges' } as Job);
+
+      expect(transaction.rentCharge.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            period: '2026-12',
+            dueDate: new Date('2026-12-05T00:00:00.000Z'),
+          }),
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips a month that is already billed without failing the run', async () => {
+    const { processor, prisma, transaction } = chargeGenerationHarness({ dueDay: 3 });
+    prisma.lease.findMany.mockResolvedValue([
+      { tenancyId: 'tenancy-1', dueDay: 3, rentAmount: 1000, tenancy: { property: { organisationId: 'organisation-1' } } },
+      { tenancyId: 'tenancy-2', dueDay: 3, rentAmount: 1000, tenancy: { property: { organisationId: 'organisation-1' } } },
+    ]);
+    transaction.rentCharge.create
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('duplicate', {
+          code: 'P2002',
+          clientVersion: 'test',
+        }),
+      )
+      .mockResolvedValueOnce({ id: 'charge-2' });
+
+    await processor.process({ name: 'generate-monthly-rent-charges' } as Job);
+
+    expect(transaction.rentCharge.create).toHaveBeenCalledTimes(2);
   });
 
   it('activates an accepted lease and tenancy when their effective dates arrive', async () => {
@@ -98,6 +149,7 @@ describe('rent charge date helpers', () => {
     const prisma = {
       lease: {
         findMany: vi.fn()
+          .mockResolvedValue([])
           .mockResolvedValueOnce([{
             id: 'lease-1',
             tenancy: {
@@ -150,6 +202,14 @@ describe('rent charge date helpers', () => {
         data: { status: UnitStatus.OCCUPIED },
       }),
     );
+    // The daily run also bills the current month so a lease activated
+    // mid-month gets its charge without waiting for the next 1st.
+    expect(prisma.lease.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: 'ACTIVE' }),
+        select: expect.objectContaining({ dueDay: true }),
+      }),
+    );
   });
 
   it('supersedes the prior lease and applies the deposit when an amendment activates', async () => {
@@ -174,6 +234,7 @@ describe('rent charge date helpers', () => {
     const prisma = {
       lease: {
         findMany: vi.fn()
+          .mockResolvedValue([])
           .mockResolvedValueOnce([{
             id: 'lease-amendment',
             amendsLeaseId: 'lease-current',
@@ -320,6 +381,7 @@ describe('rent charge date helpers', () => {
     const prisma = {
       lease: {
         findMany: vi.fn()
+          .mockResolvedValue([])
           .mockResolvedValueOnce([])
           .mockResolvedValueOnce([{ id: 'lease-ending' }]),
       },
