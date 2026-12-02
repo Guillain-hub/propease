@@ -20518,3 +20518,47 @@ body:has(.tenant-portal)::-webkit-scrollbar {
   .settings-audit-table td:last-child { white-space: normal; }
   .settings-audit-date { white-space: normal; }
 }
+
+/* Rent owed from months before the selected one (unit rows). */
+.property-ledger-prior-arrears {
+  display: block;
+  margin-top: 4px;
+  color: #b42318;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+/* Empty portfolio: guide a new account to its first property. */
+.properties-empty-state {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 36px 16px;
+  color: #475467;
+  text-align: center;
+}
+.properties-empty-state > svg {
+  color: #98a2b3;
+}
+.properties-empty-state strong {
+  color: #101828;
+  font-size: 16px;
+}
+.properties-empty-state p {
+  max-width: 380px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Readability: ledger status pills and notes were 9px. */
+.property-ledger-rent-status {
+  font-size: 11px;
+}
+.property-ledger-maintenance-button {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -2914,7 +2914,14 @@ export class LandlordService {
             select: {
               id: true,
               tenant: { select: { id: true, legalName: true } },
-              unit: { select: { unitNumber: true, property: { select: { name: true } } } },
+              unit: {
+                select: {
+                  id: true,
+                  unitNumber: true,
+                  propertyId: true,
+                  property: { select: { name: true } },
+                },
+              },
             },
           },
         },

@@ -556,7 +556,7 @@ export function TenantPortal() {
     .filter((charge) => charge.dueDate >= today)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
   const nextDueDate = lease
-    ? nextMonthlyPaymentDate(lease.startDate)
+    ? nextMonthlyPaymentDate(lease.startDate, new Date(), lease.dueDay)
     : nextCharge?.dueDate ?? null;
   const requestList = (data?.requests ?? []).filter((item) => item.unit.id === tenancy?.unit?.id);
   const activeRequests = requestList.filter((item) => !["COMPLETED", "CLOSED", "REJECTED"].includes(item.status));
