@@ -3369,14 +3369,14 @@ export class LandlordService {
               endDate: { gte: periodBounds.start },
             },
             orderBy: { startDate: 'desc' },
-            select: { rentAmount: true, startDate: true },
+            select: { rentAmount: true, dueDay: true },
           });
           if (!lease) {
             throw new ConflictException(
               'No rent charge exists for this month, and an active lease covering the month is required to create one',
             );
           }
-          const dueDate = rentDueDate(input.rentPeriod, lease.startDate.getUTCDate());
+          const dueDate = rentDueDate(input.rentPeriod, lease.dueDay);
           charge = await transaction.rentCharge.create({
             data: {
               tenancyId: tenancy.id,
@@ -3693,14 +3693,14 @@ export class LandlordService {
             endDate: { gte: periodBounds.start },
           },
           orderBy: { startDate: 'desc' },
-          select: { rentAmount: true, startDate: true },
+          select: { rentAmount: true, dueDay: true },
         });
         if (!lease) {
           throw new ConflictException(
             'No rent charge exists for this month, and an active lease covering the month is required to create one',
           );
         }
-        const dueDate = rentDueDate(input.rentPeriod, lease.startDate.getUTCDate());
+        const dueDate = rentDueDate(input.rentPeriod, lease.dueDay);
         charge = await transaction.rentCharge.create({
           data: {
             tenancyId: tenancy.id,

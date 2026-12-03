@@ -142,6 +142,7 @@ describe('TenantLeaseOnboardingService', () => {
     expect(pdf.renderDocument).toHaveBeenCalledWith(
       'Lease agreement — version 2',
       expect.any(Array),
+      expect.any(Object),
     );
   });
 
@@ -220,6 +221,7 @@ describe('TenantLeaseOnboardingService', () => {
         expect.objectContaining({ heading: '1. Term of lease' }),
         expect.objectContaining({ heading: 'Legal review notice' }),
       ]),
+      expect.any(Object),
     );
     expect(propertyModel.findFirst).toHaveBeenCalledTimes(1);
   });

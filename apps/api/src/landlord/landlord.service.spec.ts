@@ -1242,7 +1242,7 @@ describe('LandlordService payment ledger', () => {
     const tx = makeTransaction();
     tx.lease.findFirst.mockResolvedValue({
       rentAmount: new Prisma.Decimal('500.00'),
-      startDate: new Date('2026-10-05T00:00:00.000Z'),
+      dueDay: 5,
     });
     const { landlord } = serviceFor(tx);
 
@@ -1395,7 +1395,7 @@ describe('LandlordService payment ledger', () => {
     });
     tx.lease.findFirst.mockResolvedValue({
       rentAmount: new Prisma.Decimal('500.00'),
-      startDate: new Date('2026-10-05T00:00:00.000Z'),
+      dueDay: 5,
     });
     const { landlord } = serviceFor(tx);
 
