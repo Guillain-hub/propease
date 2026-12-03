@@ -110,6 +110,7 @@ type PortfolioRow = {
   expected: bigint;
   collected: bigint;
   outstanding: bigint;
+  arrears: bigint;
   expenses: bigint;
   overdue: number;
   openMaintenance: number;
@@ -159,6 +160,17 @@ function propertyTabForAttentionSection(section: string): PropertyWorkspaceTab {
       return "overview";
   }
 }
+function attentionSummary(items: PropertyAttentionItem[]): string {
+  if (!items.length) return "";
+  // Lead with the most urgent item (overdue rent, etc.) rather than whichever came first.
+  const lead = items.find((item) => item.tone === "urgent") ?? items[0];
+  return items.length > 1 ? `${lead.title} +${items.length - 1} more` : lead.title;
+}
+
+function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
 type PropertyAttentionItem = {
   id: string;
   title: string;
@@ -192,6 +204,7 @@ type UnitLedgerDetails = {
   expiring: boolean;
   rentAmount: bigint;
   balance: bigint;
+  priorArrears: bigint;
   rentStatus: PortfolioRentStatus;
   rentStatusDetail: string | null;
   depositHeld: bigint;
@@ -349,7 +362,22 @@ function stringValue(value: unknown, fallback = "—"): string {
 function leaseStatusLabel(status: string): string {
   if (status === "PENDING_TENANT_REVIEW") return "Awaiting tenant response";
   if (status === "CHANGES_REQUESTED") return "Changes requested";
-  return status.replaceAll("_", " ");
+  const words = status.replaceAll("_", " ").toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function leaseActivityTitle(status: string): string {
+  const titles: Record<string, string> = {
+    ACTIVE: "Lease activated",
+    TENANT_ACCEPTED: "Lease accepted by tenant",
+    TENANT_DECLINED: "Lease declined by tenant",
+    PENDING_TENANT_REVIEW: "Lease sent to tenant",
+    CHANGES_REQUESTED: "Tenant requested lease changes",
+    EXPIRED: "Lease expired",
+    TERMINATED: "Lease terminated",
+    DRAFT: "Lease drafted",
+  };
+  return titles[status] ?? `Lease ${leaseStatusLabel(status).toLowerCase()}`;
 }
 
 function nested(value: unknown, ...keys: string[]): unknown {
@@ -1384,7 +1412,6 @@ export function LandlordSectionWorkspace({
     const inspectionRows = rowsFor(data, "inspections");
     const maintenanceRows = rowsFor(data, "requests");
     const leaseRows = rowsFor(data, "leases");
-    const paymentRows = rowsFor(data, "payments");
     const expenseRows = rowsFor(data, "expenses");
 
     return properties
@@ -1490,43 +1517,26 @@ export function LandlordSectionWorkspace({
         today,
       );
       const rentStatus = rentStatusResult.status;
-      const collected = paymentRows
-        .filter(
-          (payment) =>
-            !payment.reversedAt &&
-            stringValue(payment.receivedAt, "").slice(0, 7) === selectedRentPeriod,
-        )
-        .reduce(
-          (sum, payment) => {
-            const paymentPropertyId = stringValue(
-              nested(payment, "tenancy", "unit", "propertyId"),
-              "",
-            );
-            if (paymentPropertyId) {
-              return paymentPropertyId === propertyId
-                ? sum + amountMinorUnits(payment.amount)
-                : sum;
-            }
-            return sum + rowsFor(payment, "allocations")
-              .filter(
-                (allocation) =>
-                  stringValue(
-                    nested(allocation, "rentCharge", "tenancy", "unit", "propertyId"),
-                    "",
-                  ) === propertyId,
-              )
-              .reduce(
-                (allocationSum, allocation) =>
-                  allocationSum + amountMinorUnits(allocation.allocatedAmount),
-                BigInt(0),
-              );
-          },
-          BigInt(0),
-        );
+      // Rent paid toward this month's charges, whenever it was received. Counting
+      // payments by received date mixed late payments for earlier months (and
+      // advance payments) into the wrong month.
+      const collected = periodCharges.reduce((sum, charge) => {
+        const paid = amountMinorUnits(charge.amount) - amountMinorUnits(charge.balance);
+        return paid > BigInt(0) ? sum + paid : sum;
+      }, BigInt(0));
       const outstanding = periodCharges.reduce(
         (sum, charge) => sum + amountMinorUnits(charge.balance),
         BigInt(0),
       );
+      // Everything still owed on this property across all months, so unpaid
+      // rent from earlier months does not vanish when a new month starts.
+      const arrears = charges
+        .filter(
+          (charge) =>
+            charge.status !== "VOID" &&
+            propertyTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")),
+        )
+        .reduce((sum, charge) => sum + amountMinorUnits(charge.balance), BigInt(0));
       const expected = periodTenancies.reduce(
         (sum, tenancy) => {
           const tenancyId = stringValue(tenancy.id, "");
@@ -1723,6 +1733,7 @@ export function LandlordSectionWorkspace({
           `${stringValue(nested(charge, "tenancy", "tenant", "legalName"), "Tenant")} · ${formatAmount(charge.balance, currency)}`,
           "Rent & Deposits",
           unitId,
+          overdueCharge ? "urgent" : undefined,
         );
       }
       for (const deposit of deposits) {
@@ -1884,6 +1895,7 @@ export function LandlordSectionWorkspace({
         expected,
         collected,
         outstanding,
+        arrears,
         expenses,
         overdue,
         openMaintenance,
@@ -1972,6 +1984,7 @@ export function LandlordSectionWorkspace({
         propertyQuickFilter === "all" ||
         (propertyQuickFilter === "outstanding" &&
           (row.outstanding > BigInt(0) ||
+            row.arrears > BigInt(0) ||
             ["OVERDUE", "PARTIAL", "UNPAID"].includes(row.rentStatus))) ||
         (propertyQuickFilter === "vacant" && row.vacant > 0) ||
         (propertyQuickFilter === "expiring" && row.expiringLeases > 0);
@@ -2006,6 +2019,7 @@ export function LandlordSectionWorkspace({
       expected: totals.expected + row.expected,
       collected: totals.collected + row.collected,
       outstanding: totals.outstanding + row.outstanding,
+      arrears: totals.arrears + row.arrears,
       maintenance: totals.maintenance + row.openMaintenance,
       expiring: totals.expiring + row.expiringLeases,
     }),
@@ -2015,6 +2029,7 @@ export function LandlordSectionWorkspace({
       expected: BigInt(0),
       collected: BigInt(0),
       outstanding: BigInt(0),
+      arrears: BigInt(0),
       maintenance: 0,
       expiring: 0,
     },
@@ -2027,7 +2042,7 @@ export function LandlordSectionWorkspace({
         100,
         Number((portfolioTotals.collected * BigInt(100)) / portfolioTotals.expected),
       )
-    : 100;
+    : 0;
   const visibleMultiUnitIds = visiblePropertyRows
     .filter((row) => row.units > 1)
     .map((row) => row.propertyId);
@@ -3753,6 +3768,18 @@ export function LandlordSectionWorkspace({
       tenancy ? 1 : 0,
       portfolioToday,
     );
+    // Unpaid rent from months before the selected one, so a tenant who still
+    // owes last month is not shown as fine once a new month begins.
+    const priorArrears = tenancyId
+      ? charges
+          .filter(
+            (charge) =>
+              stringValue(nested(charge, "tenancy", "id"), "") === tenancyId &&
+              charge.status !== "VOID" &&
+              stringValue(charge.period, "") < selectedRentPeriod,
+          )
+          .reduce((sum, charge) => sum + amountMinorUnits(charge.balance), BigInt(0))
+      : BigInt(0);
     const deposit = deposits.find(
       (item) =>
         stringValue(nested(item, "tenancy", "id"), "") === tenancyId,
@@ -3797,6 +3824,7 @@ export function LandlordSectionWorkspace({
           unit.rentAmount,
       ),
       balance,
+      priorArrears,
       rentStatus: rentStatusResult.status,
       rentStatusDetail: rentStatusResult.detail,
       depositHeld: amountMinorUnits(deposit?.heldBalance ?? deposit?.receivedAmount),
@@ -3819,9 +3847,11 @@ export function LandlordSectionWorkspace({
   const actionAttentionItems = actionPropertyRow?.attentionItems.filter((item) =>
     !actionUnitId || item.unitId === actionUnitId,
   ) ?? [];
-  const actionNeededItems = actionPropertyRow?.actionItems.filter((item) =>
+  const actionNeededItems = (actionPropertyRow?.actionItems.filter((item) =>
     !actionUnitId || item.unitId === actionUnitId,
-  ) ?? [];
+  ) ?? []).sort((left, right) =>
+    Number(right.tone === "urgent") - Number(left.tone === "urgent"),
+  );
   return (
     <div
       className={`landlord-section${section === "Properties" ? " is-properties-section" : ""}${propertyAction?.type === "manage-property" || propertyAction?.type === "manage" ? " is-property-action-page" : ""}`}
@@ -4147,11 +4177,15 @@ export function LandlordSectionWorkspace({
                     <span className="property-portfolio-kpi-icon is-positive"><Banknote size={17} aria-hidden="true" /></span>
                   </div>
                   <strong className="tabular-nums">{formatAmount(portfolioTotals.collected, currency)}</strong>
-                  <p>
-                    Received in {rentPeriodLabel(selectedRentPeriod)} · of {formatAmount(portfolioTotals.expected, currency)} expected
-                    <b>{collectionRate}%</b>
-                  </p>
-                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% rent collected in ${rentPeriodLabel(selectedRentPeriod)}`}>
+                  {portfolioTotals.expected > BigInt(0) ? (
+                    <p>
+                      Paid toward {rentPeriodLabel(selectedRentPeriod)} rent · of {formatAmount(portfolioTotals.expected, currency)} expected
+                      <b>{collectionRate}%</b>
+                    </p>
+                  ) : (
+                    <p>No rent expected for {rentPeriodLabel(selectedRentPeriod)}</p>
+                  )}
+                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% of ${rentPeriodLabel(selectedRentPeriod)} rent collected`}>
                     <span style={{ width: `${collectionRate}%` }} />
                   </div>
                 </article>
@@ -4160,10 +4194,12 @@ export function LandlordSectionWorkspace({
                     <span>Rent Outstanding</span>
                     <span className="property-portfolio-kpi-icon is-warning"><CalendarDays size={17} aria-hidden="true" /></span>
                   </div>
-                  <strong className="is-arrears tabular-nums">{formatAmount(portfolioTotals.outstanding, currency)}</strong>
+                  <strong className={`tabular-nums${portfolioTotals.arrears > BigInt(0) ? " is-arrears" : ""}`}>{formatAmount(portfolioTotals.arrears, currency)}</strong>
                   <p>
-                    {rentPeriodLabel(selectedRentPeriod)} · {portfolioRows.filter((row) => row.outstanding > BigInt(0)).length} properties with a balance
-                    {portfolioTotals.outstanding > BigInt(0) && (
+                    {portfolioTotals.arrears > BigInt(0)
+                      ? `${formatAmount(portfolioTotals.outstanding, currency)} for ${rentPeriodLabel(selectedRentPeriod)}${portfolioTotals.arrears > portfolioTotals.outstanding ? ` · ${formatAmount(portfolioTotals.arrears - portfolioTotals.outstanding, currency)} from earlier months` : ""}`
+                      : "All rent is paid up"}
+                    {portfolioTotals.arrears > BigInt(0) && (
                       <button
                         type="button"
                         onClick={() => {
@@ -4183,7 +4219,7 @@ export function LandlordSectionWorkspace({
                   </div>
                   <div className="property-portfolio-alert-metrics">
                     <span><strong>{portfolioTotals.maintenance}</strong><small>tickets</small></span>
-                    <span><strong>{portfolioTotals.expiring}</strong><small>leases expiring</small></span>
+                    <span><strong>{portfolioTotals.expiring}</strong><small>{portfolioTotals.expiring === 1 ? "lease expiring" : "leases expiring"}</small></span>
                   </div>
                   <p>
                     Needs attention this month
@@ -4464,7 +4500,7 @@ export function LandlordSectionWorkspace({
                                   </strong>
                                   <span className="property-ledger-cell-note">
                                     {vacantUnits} vacant
-                                    {row.expiringLeases > 0 ? ` · ${row.expiringLeases} leases expiring` : ""}
+                                    {row.expiringLeases > 0 ? ` · ${plural(row.expiringLeases, "lease")} expiring` : ""}
                                   </span>
                                 </>
                               ) : primaryUnit ? (
@@ -4520,9 +4556,10 @@ export function LandlordSectionWorkspace({
                                     type="button"
                                     aria-label={`Attention needed for ${stringValue(property.name)}`}
                                     className="property-ledger-maintenance-button"
+                                    title={row.actionItems.map((item) => item.title).join("\n")}
                                     onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                   >
-                                    Attention needed
+                                    {attentionSummary(row.actionItems)}
                                   </button>
                                 ) : (
                                   <span className="property-ledger-maintenance-clear">
@@ -4657,7 +4694,7 @@ export function LandlordSectionWorkspace({
                                     <span className="properties-property-info">
                                       <strong>Unit {stringValue(unit.unit.unitNumber, "—")}</strong>
                                       <small>
-                                        {unit.unit.bedrooms ? `${stringValue(unit.unit.bedrooms)} bedrooms` : "Rental unit"}
+                                        {unit.unit.bedrooms ? plural(Number(unit.unit.bedrooms), "bedroom") : "Rental unit"}
                                         {unit.unit.floor ? ` · Floor ${stringValue(unit.unit.floor)}` : ""}
                                       </small>
                                     </span>
@@ -4692,6 +4729,11 @@ export function LandlordSectionWorkspace({
                                       ? unit.rentStatusDetail ?? unitStatusLabel
                                       : unitStatusLabel}
                                   </span>
+                                  {unit.priorArrears > BigInt(0) && (
+                                    <span className="property-ledger-prior-arrears">
+                                      {formatAmount(unit.priorArrears, currency)} owed from earlier months
+                                    </span>
+                                  )}
                                 </td>
                                 <td data-label="Alerts & Follow-up">
                                   <div className="property-ledger-maintenance">
@@ -4705,8 +4747,9 @@ export function LandlordSectionWorkspace({
                                           propertyId,
                                           unitId: unit.unitId,
                                         })}
+                                        title={unitAttentionItems.map((item) => item.title).join("\n")}
                                       >
-                                        Attention needed
+                                        {attentionSummary(unitAttentionItems)}
                                       </button>
                                     ) : (
                                       <span className="property-ledger-maintenance-clear">
@@ -4792,7 +4835,22 @@ export function LandlordSectionWorkspace({
                       );
                     })}
                     {!visiblePropertyRows.length && (
-                      <tr><td className="properties-empty-cell" colSpan={5}>No properties match those filters.</td></tr>
+                      <tr>
+                        <td className="properties-empty-cell" colSpan={5}>
+                          {portfolioRows.length ? (
+                            "No properties match those filters."
+                          ) : (
+                            <div className="properties-empty-state">
+                              <Building2 size={28} aria-hidden="true" />
+                              <strong>Add your first property</strong>
+                              <p>Add a building or house with its units, then assign tenants and start tracking rent.</p>
+                              <button className="property-ledger-primary-action" type="button" onClick={() => setPropertySetupOpen(true)}>
+                                <Plus size={15} aria-hidden="true" /> Add Property
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -6277,7 +6335,7 @@ function PropertyActionWorkspace({
       .filter(Boolean),
   ));
   const nextRentPaymentDate = activePropertyLeases
-    .map((lease) => nextMonthlyPaymentDate(stringValue(lease.startDate, "")) ?? "")
+    .map((lease) => nextMonthlyPaymentDate(stringValue(lease.startDate, ""), new Date(), lease.dueDay) ?? "")
     .filter(Boolean)
     .sort((left, right) => left.localeCompare(right))[0] ?? "";
   const openPropertyMaintenance = propertyMaintenance.filter(
@@ -6286,8 +6344,9 @@ function PropertyActionWorkspace({
   const completedPropertyInspectionCount = propertyInspections.filter(
     (inspection) => inspection.status === "COMPLETED",
   ).length;
-  const expectedMonthlyRent = activePropertyUnits.reduce(
-    (total, row) => total + amountMinorUnits(row.rentAmount),
+  // Rent from active leases only; vacant units are not expected to pay.
+  const expectedMonthlyRent = activePropertyLeases.reduce(
+    (total, lease) => total + amountMinorUnits(lease.rentAmount),
     BigInt(0),
   );
   const outstandingPropertyBalance = propertyRentCharges
@@ -6322,7 +6381,7 @@ function PropertyActionWorkspace({
       {
         id: `lease-${stringValue(lease.id, "")}`,
         kind: "lease",
-        title: `Lease ${leaseStatusLabel(stringValue(lease.status, ""))}`,
+        title: leaseActivityTitle(stringValue(lease.status, "")),
         detail: `${stringValue(nested(lease, "tenancy", "tenant", "legalName"), "Tenant")} · Unit ${stringValue(nested(lease, "tenancy", "unit", "unitNumber"), "Rental space")}`,
       },
       lease.updatedAt,
