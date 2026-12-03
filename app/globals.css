@@ -13,10 +13,10 @@
   --line: #e5e7eb;
   --paper: #FFFFFF;
   --wash: var(--light-gray);
-  --form-accent: #287653;
-  --form-accent-dark: #1f6243;
-  --form-accent-soft: #edf7f1;
-  --form-accent-border: #b9d8c6;
+  --form-accent: #14283f;
+  --form-accent-dark: #0d1c2e;
+  --form-accent-soft: #eef2f7;
+  --form-accent-border: #c8d2de;
 }
 
 * { box-sizing: border-box; }
