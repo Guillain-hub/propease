@@ -960,18 +960,21 @@ export class PropertyOwnerUpdateInput {
 }
 
 export class OrganisationSettingsInput {
+  @IsOptional()
   @IsString()
   @MinLength(2)
   @MaxLength(180)
-  name!: string;
+  name?: string;
 
+  @IsOptional()
   @IsString()
   @Matches(/^[A-Z]{2}$/)
-  country!: string;
+  country?: string;
 
+  @IsOptional()
   @IsString()
   @Matches(/^[A-Z]{3}$/)
-  currency!: string;
+  currency?: string;
 
   @IsOptional()
   @IsString()

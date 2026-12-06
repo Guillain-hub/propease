@@ -506,6 +506,16 @@ export default function DashboardPage() {
       <div className="landlord-main">
         <header className="landlord-topbar">
           <div className="dashboard-topbar-leading">
+            <button
+              className="dashboard-menu-button"
+              type="button"
+              aria-label={navigationOpen ? "Close navigation" : "Open navigation"}
+              aria-expanded={navigationOpen}
+              aria-controls="landlord-dashboard-navigation"
+              onClick={() => setNavigationOpen((open) => !open)}
+            >
+              {navigationOpen ? <X size={19} /> : <Menu size={21} />}
+            </button>
             <Image
               className="dashboard-topbar-logo"
               src="/images/new logo.png"
@@ -578,19 +588,6 @@ export default function DashboardPage() {
             </div>
           </div>
         </header>
-
-        <div className="dashboard-navigation-toggle-row">
-          <button
-            className="dashboard-menu-button"
-            type="button"
-            aria-label={navigationOpen ? "Close navigation" : "Open navigation"}
-            aria-expanded={navigationOpen}
-            aria-controls="landlord-dashboard-navigation"
-            onClick={() => setNavigationOpen((open) => !open)}
-          >
-            {navigationOpen ? <X size={19} /> : <Menu size={21} />}
-          </button>
-        </div>
 
         <div className={`landlord-content${activeSection === "Properties" ? " is-property-command-center" : ""}`}>
           {!data.organisation ? (

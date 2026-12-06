@@ -1,12 +1,15 @@
+import 'reflect-metadata';
 import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { AuthProvider, EmailLoginCodePurpose } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { createHmac } from 'node:crypto';
+import { validate } from 'class-validator';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
+import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { AuthService } from './auth.service.js';
 
 function makeService(user: unknown, resetToken: unknown = null) {
@@ -30,12 +33,14 @@ function makeService(user: unknown, resetToken: unknown = null) {
     userAuthProvider: {
       findUnique: vi.fn().mockResolvedValue(null),
       upsert: vi.fn().mockResolvedValue({}),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     tenant: { findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn() },
+    organisation: { findMany: vi.fn().mockResolvedValue([{ id: 'org-1' }]) },
     organisationInvitation: { findFirst: vi.fn(), updateMany: vi.fn() },
     organisationMember: { upsert: vi.fn() },
     propertyAssignment: { deleteMany: vi.fn(), createMany: vi.fn() },
-    auditLog: { create: vi.fn() },
+    auditLog: { create: vi.fn().mockResolvedValue({}) },
     authSession: {
       create: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -74,6 +79,26 @@ function makeService(user: unknown, resetToken: unknown = null) {
   );
   return { service, prisma, transaction, send };
 }
+
+describe('ChangePasswordDto', () => {
+  it('accepts an eight-character new password and rejects shorter values', async () => {
+    const accepted = Object.assign(new ChangePasswordDto(), {
+      currentPassword: 'current-password',
+      newPassword: '12345678',
+    });
+    const rejected = Object.assign(new ChangePasswordDto(), {
+      currentPassword: 'current-password',
+      newPassword: '1234567',
+    });
+
+    await expect(validate(accepted)).resolves.toHaveLength(0);
+    await expect(validate(rejected)).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ property: 'newPassword' }),
+      ]),
+    );
+  });
+});
 
 describe('AuthService password recovery', () => {
   afterEach(() => {
@@ -201,6 +226,54 @@ describe('AuthService password changes', () => {
     expect(transaction.authSession.updateMany).toHaveBeenLastCalledWith({
       where: { userId: 'user-1', id: { not: 'session-1' }, revokedAt: null },
       data: { revokedAt: expect.any(Date) },
+    });
+    expect(transaction.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organisationId: 'org-1',
+        userId: 'user-1',
+        action: 'account.password_updated',
+        entityType: 'user',
+        entityId: 'user-1',
+      }),
+    });
+  });
+});
+
+describe('AuthService account profile updates', () => {
+  it('normalizes profile fields and appends an audit entry for each active workspace', async () => {
+    const { service, transaction } = makeService({ id: 'user-1' });
+    transaction.organisation.findMany.mockResolvedValue([
+      { id: 'org-1' },
+      { id: 'org-2' },
+    ]);
+
+    await expect(
+      service.updateAccountProfile('user-1', {
+        name: '  Jordan Lee  ',
+        email: ' JORDAN@EXAMPLE.COM ',
+        phone: ' +250 700 000 000 ',
+      }),
+    ).resolves.toEqual({ message: 'Profile updated successfully' });
+
+    expect(transaction.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1' },
+      data: {
+        name: 'Jordan Lee',
+        email: 'jordan@example.com',
+        phone: '+250 700 000 000',
+      },
+    });
+    expect(transaction.userAuthProvider.updateMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1', provider: AuthProvider.EMAIL_PASSWORD },
+      data: { providerEmail: 'jordan@example.com' },
+    });
+    expect(transaction.auditLog.create).toHaveBeenCalledTimes(2);
+    expect(transaction.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organisationId: 'org-1',
+        action: 'account.profile_updated',
+        metadata: { fields: ['name', 'email', 'phone'] },
+      }),
     });
   });
 });

@@ -15,7 +15,10 @@ import { ConfigService } from '@nestjs/config';
 import { validate } from 'class-validator';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
-import { InspectionItemPhotosInput } from './dto/landlord.dto.js';
+import {
+  InspectionItemPhotosInput,
+  OrganisationSettingsInput,
+} from './dto/landlord.dto.js';
 import { LandlordService } from './landlord.service.js';
 
 const futureDate = new Date(Date.now() + 86400000);
@@ -25,6 +28,16 @@ describe('InspectionItemPhotosInput', () => {
     const input = Object.assign(new InspectionItemPhotosInput(), {
       area: 'Kitchen',
       photoFileIds: ['123e4567-e89b-42d3-a456-426614174000'],
+    });
+
+    await expect(validate(input)).resolves.toHaveLength(0);
+  });
+});
+
+describe('OrganisationSettingsInput', () => {
+  it('accepts landlord profile fields without requiring organisation fields', async () => {
+    const input = Object.assign(new OrganisationSettingsInput(), {
+      landlordLegalName: 'Jordan Lee',
     });
 
     await expect(validate(input)).resolves.toHaveLength(0);
@@ -81,6 +94,56 @@ describe('LandlordService property manager access', () => {
         propertyOwnerId: 'owner-1',
       }),
     ).rejects.toThrow('Only owners and administrators can assign property ownership');
+  });
+});
+
+describe('LandlordService settings updates', () => {
+  it('updates only submitted landlord profile fields and audits the change', async () => {
+    const transaction = {
+      organisation: {
+        update: vi.fn().mockResolvedValue({
+          id: 'organisation-1',
+          name: 'PropEase',
+          country: 'RW',
+          currency: 'RWF',
+        }),
+      },
+      auditLog: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const prisma = {
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new LandlordService(
+      prisma as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await service.updateSettings(
+      'organisation-1',
+      'user-1',
+      MembershipRole.OWNER,
+      { landlordLegalName: '  Jordan Lee  ' },
+    );
+
+    expect(transaction.organisation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'organisation-1' },
+        data: { landlordLegalName: 'Jordan Lee' },
+      }),
+    );
+    expect(transaction.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organisationId: 'organisation-1',
+        userId: 'user-1',
+        action: 'organisation.landlord_profile_updated',
+        entityType: 'organisation',
+        entityId: 'organisation-1',
+      }),
+    });
   });
 });
 
@@ -516,7 +579,7 @@ describe('LandlordService payment ledger', () => {
           actualCost: null,
           tenant: null,
         });
-      const { landlord } = serviceFor(tx);
+      const { landlord, prisma } = serviceFor(tx);
 
       await landlord.updateMaintenance(
         'organisation-1',
@@ -543,6 +606,10 @@ describe('LandlordService payment ledger', () => {
       expect(updates[1].actualCost.toString()).toBe('2500');
       expect(updates[1].actualCostPayer).toBe('OWNER_EXPENSE');
       expect(tx.maintenanceExpense.create).toHaveBeenCalledOnce();
+      expect(prisma.$transaction).toHaveBeenLastCalledWith(
+        expect.any(Function),
+        { maxWait: 10_000, timeout: 20_000 },
+      );
     });
 
     it('allows a manager to resolve an open request directly when recording its final cost', async () => {
@@ -1175,7 +1242,7 @@ describe('LandlordService payment ledger', () => {
     const tx = makeTransaction();
     tx.lease.findFirst.mockResolvedValue({
       rentAmount: new Prisma.Decimal('500.00'),
-      startDate: new Date('2026-10-05T00:00:00.000Z'),
+      dueDay: 5,
     });
     const { landlord } = serviceFor(tx);
 
@@ -1328,7 +1395,7 @@ describe('LandlordService payment ledger', () => {
     });
     tx.lease.findFirst.mockResolvedValue({
       rentAmount: new Prisma.Decimal('500.00'),
-      startDate: new Date('2026-10-05T00:00:00.000Z'),
+      dueDay: 5,
     });
     const { landlord } = serviceFor(tx);
 

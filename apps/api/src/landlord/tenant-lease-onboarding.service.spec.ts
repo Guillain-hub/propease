@@ -142,6 +142,7 @@ describe('TenantLeaseOnboardingService', () => {
     expect(pdf.renderDocument).toHaveBeenCalledWith(
       'Lease agreement — version 2',
       expect.any(Array),
+      expect.any(Object),
     );
   });
 
@@ -220,6 +221,7 @@ describe('TenantLeaseOnboardingService', () => {
         expect.objectContaining({ heading: '1. Term of lease' }),
         expect.objectContaining({ heading: 'Legal review notice' }),
       ]),
+      expect.any(Object),
     );
     expect(propertyModel.findFirst).toHaveBeenCalledTimes(1);
   });
@@ -376,7 +378,7 @@ describe('TenantLeaseOnboardingService', () => {
       depositTransaction: { create: vi.fn().mockResolvedValue({}) },
       leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
     };
-    const { service, email } = serviceWith(tx, {
+    const { service, email, prisma } = serviceWith(tx, {
       organisation: {
         findUnique: vi.fn().mockResolvedValue({ currency: 'RWF' }),
       },
@@ -418,6 +420,14 @@ describe('TenantLeaseOnboardingService', () => {
       status: LeaseStatus.PENDING_TENANT_REVIEW,
       emailSent: true,
     });
+    expect(prisma.$transaction).toHaveBeenCalledWith(
+      expect.any(Function),
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 10_000,
+        timeout: 20_000,
+      },
+    );
     expect(tx.unit.findFirst).not.toHaveBeenCalled();
     expect(tx.tenancy.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1170,7 +1180,7 @@ describe('TenantLeaseOnboardingService', () => {
       leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
       notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
     };
-    const { service, email, notifications } = serviceWith(tx, {
+    const { service, email, notifications, prisma } = serviceWith(tx, {
       tenantLeaseOnboarding: {
         findUnique: vi.fn().mockResolvedValue(onboarding),
       },
@@ -1182,6 +1192,11 @@ describe('TenantLeaseOnboardingService', () => {
       signatureConsent: true,
     });
 
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
     expect(result).toMatchObject({
       leaseId: 'lease-unit-1',
       status: LeaseStatus.ACTIVE,

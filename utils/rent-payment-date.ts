@@ -15,11 +15,18 @@ export function leaseActivationDay(startDate: unknown): number | null {
 export function nextMonthlyPaymentDate(
   startDate: unknown,
   fromDate = new Date(),
+  dueDay?: unknown,
 ): string | null {
   const activationDate = parseDateOnly(startDate);
   if (!activationDate) return null;
 
-  const activationDay = activationDate.getUTCDate();
+  // Use the due day agreed in the lease when there is one; fall back to the
+  // lease start day for older leases.
+  const agreedDueDay = Number(dueDay);
+  const activationDay =
+    Number.isInteger(agreedDueDay) && agreedDueDay >= 1 && agreedDueDay <= 31
+      ? agreedDueDay
+      : activationDate.getUTCDate();
   const today = Date.UTC(
     fromDate.getUTCFullYear(),
     fromDate.getUTCMonth(),
