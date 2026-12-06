@@ -789,7 +789,11 @@ export class TenantLeaseOnboardingService {
           },
         };
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 10_000,
+        timeout: 20_000,
+      },
     );
 
     const emailSent = await this.sendReviewEmail(
@@ -1479,7 +1483,11 @@ export class TenantLeaseOnboardingService {
         }
         return null;
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 10_000,
+        timeout: 20_000,
+      },
     );
 
     if (lifecycleInspection) {

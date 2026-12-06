@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Activity,
   ArrowDownToLine,
   Bath,
   Banknote,
@@ -20,6 +21,7 @@ import {
   ChevronRight,
   Droplets,
   Eye,
+  EyeOff,
   FileText,
   Home,
   Info,
@@ -56,6 +58,8 @@ import {
   leaseAgreementValuesFromSnapshot,
   serializeLeaseAgreementValues,
 } from "./lease-agreement-fields";
+import type { LeaseAgreementDocumentData } from "./lease-agreement-document";
+import { LeaseAgreementDocumentReader } from "./lease-agreement-document-reader";
 import type { LeaseAgreementFormValues } from "./lease-agreement-fields";
 import { LeaseAgreementPdfPreview } from "./lease-agreement-pdf-preview";
 import { MaintenanceWorkspace } from "@/components/maintenance-workspace";
@@ -108,6 +112,7 @@ type PortfolioRow = {
   expected: bigint;
   collected: bigint;
   outstanding: bigint;
+  arrears: bigint;
   expenses: bigint;
   overdue: number;
   openMaintenance: number;
@@ -157,6 +162,17 @@ function propertyTabForAttentionSection(section: string): PropertyWorkspaceTab {
       return "overview";
   }
 }
+function attentionSummary(items: PropertyAttentionItem[]): string {
+  if (!items.length) return "";
+  // Lead with the most urgent item (overdue rent, etc.) rather than whichever came first.
+  const lead = items.find((item) => item.tone === "urgent") ?? items[0];
+  return items.length > 1 ? `${lead.title} +${items.length - 1} more` : lead.title;
+}
+
+function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
 type PropertyAttentionItem = {
   id: string;
   title: string;
@@ -190,6 +206,7 @@ type UnitLedgerDetails = {
   expiring: boolean;
   rentAmount: bigint;
   balance: bigint;
+  priorArrears: bigint;
   rentStatus: PortfolioRentStatus;
   rentStatusDetail: string | null;
   depositHeld: bigint;
@@ -204,7 +221,7 @@ type PropertyActionState =
       unitId?: string;
       initialTab?: PropertyWorkspaceTab;
     }
-  | { type: "assign"; propertyId: string; unitId: string }
+  | { type: "assign"; propertyId: string; unitId?: string }
   | {
       type: "rent";
       propertyId: string;
@@ -250,7 +267,9 @@ const propertyActionFromSearch = (search: string): PropertyActionState | null =>
       ...(tab ? { initialTab } : {}),
     };
   }
-  if (type === "assign") return unitId ? { type, propertyId, unitId } : null;
+  if (type === "assign") {
+    return { type, propertyId, ...(unitId ? { unitId } : {}) };
+  }
   if (type === "rent") {
     return unitId
       ? {
@@ -344,10 +363,38 @@ function stringValue(value: unknown, fallback = "—"): string {
   return fallback;
 }
 
+function restoreStringFields<T extends Record<string, string>>(
+  current: T,
+  saved: ValueRecord,
+): T {
+  const restored = { ...current };
+  for (const [key, value] of Object.entries(saved)) {
+    if (Object.prototype.hasOwnProperty.call(current, key) && typeof value === "string") {
+      Object.assign(restored, { [key]: value });
+    }
+  }
+  return restored;
+}
+
 function leaseStatusLabel(status: string): string {
   if (status === "PENDING_TENANT_REVIEW") return "Awaiting tenant response";
   if (status === "CHANGES_REQUESTED") return "Changes requested";
-  return status.replaceAll("_", " ");
+  const words = status.replaceAll("_", " ").toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function leaseActivityTitle(status: string): string {
+  const titles: Record<string, string> = {
+    ACTIVE: "Lease activated",
+    TENANT_ACCEPTED: "Lease accepted by tenant",
+    TENANT_DECLINED: "Lease declined by tenant",
+    PENDING_TENANT_REVIEW: "Lease sent to tenant",
+    CHANGES_REQUESTED: "Tenant requested lease changes",
+    EXPIRED: "Lease expired",
+    TERMINATED: "Lease terminated",
+    DRAFT: "Lease drafted",
+  };
+  return titles[status] ?? `Lease ${leaseStatusLabel(status).toLowerCase()}`;
 }
 
 function nested(value: unknown, ...keys: string[]): unknown {
@@ -542,6 +589,18 @@ function dateLabel(value: unknown): string {
     : new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(parsed);
 }
 
+function auditActionLabel(value: unknown): string {
+  const action = stringValue(value, "Activity");
+  const knownLabels: Record<string, string> = {
+    "account.profile_updated": "Profile updated",
+    "account.password_updated": "Password updated",
+    "organisation.settings_updated": "Organisation settings updated",
+    "organisation.landlord_profile_updated": "Landlord profile updated",
+  };
+  return knownLabels[action] ??
+    action.replace(/[._-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
 type LeaseWizardValues = {
   startDate: string;
   endDate: string;
@@ -559,10 +618,10 @@ type SavedLandlordProfile = {
 };
 
 const leaseWizardStageLabels = [
-  "Term & Rent",
   "Parties & ID",
+  "Term, Rent, Banking & Deposit",
   "Utilities & Rules",
-  "Notices & Clauses",
+  "Notices & Inspection",
 ];
 
 function validDateInput(value: string) {
@@ -584,17 +643,26 @@ function getLeaseWizardStageIssues(
   lease: LeaseWizardValues,
   agreement: LeaseAgreementFormValues,
   currency: string,
+  managementMode = false,
 ) {
-  if (stage !== 0) return getLeaseAgreementStageIssues(stage, agreement);
+  const agreementIssues = getLeaseAgreementStageIssues(
+    stage,
+    agreement,
+    managementMode,
+  );
+  if (stage !== 1) return agreementIssues;
   return [
+    ...agreementIssues,
     ...(validDateInput(lease.startDate) ? [] : ["Lease start"]),
     ...(validDateInput(lease.endDate) ? [] : ["Lease end"]),
-    ...(validLeaseAmount(lease.rentAmount, currency) ? [] : ["Monthly rent"]),
-    ...(validLeaseAmount(lease.depositAmount, currency) ? [] : ["Security deposit"]),
+    ...(validLeaseAmount(lease.rentAmount, agreement.currency || currency) ? [] : ["Monthly rent"]),
+    ...(validLeaseAmount(lease.depositAmount, agreement.currency || currency) ? [] : ["Security deposit"]),
     ...(Number.isInteger(Number(lease.dueDay)) && Number(lease.dueDay) >= 1 && Number(lease.dueDay) <= 31
       ? []
       : ["Monthly rent due day"]),
-    ...(lease.paymentFrequency === "MONTHLY" ? [] : ["Payment frequency"]),
+    ...(["MONTHLY", "QUARTERLY", "SEMI_ANNUALLY", "ANNUALLY"].includes(lease.paymentFrequency)
+      ? []
+      : ["Payment frequency"]),
   ];
 }
 
@@ -877,6 +945,16 @@ export function LandlordSectionWorkspace({
   const router = useRouter();
   const [data, setData] = useState<ValueRecord>({});
   const [form, setForm] = useState<Record<string, string>>({});
+  const [accountProfile, setAccountProfile] = useState<ValueRecord>({});
+  const [profileForm, setProfileForm] = useState({ name: "", email: "", phone: "" });
+  const [passwordForm, setPasswordForm] = useState({
+    currentPassword: "",
+    newPassword: "",
+    confirmPassword: "",
+  });
+  const [showSettingsPasswords, setShowSettingsPasswords] = useState(false);
+  const [passwordValidationError, setPasswordValidationError] = useState<string | null>(null);
+  const [auditSearch, setAuditSearch] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [paymentReviewStep, setPaymentReviewStep] = useState<0 | 1>(0);
@@ -1196,8 +1274,8 @@ export function LandlordSectionWorkspace({
         Settings: [["settings", "settings"]],
       };
       const entries = endpoints[section];
-      const results: Array<readonly [string, unknown]> = (
-        await Promise.all(
+      const [fetchedResults, accountResponse] = await Promise.all([
+        Promise.all(
           entries.map(async ([path, key, collection]) => {
             const value = await apiRequest<ValueRecord>(
               `${base}${path ? `/${path}` : ""}`,
@@ -1210,8 +1288,12 @@ export function LandlordSectionWorkspace({
             }
             return fetched;
           }),
-        )
-      ).flat();
+        ),
+        section === "Settings"
+          ? apiRequest<{ user: ValueRecord }>("/auth/me")
+          : Promise.resolve(null),
+      ]);
+      const results: Array<readonly [string, unknown]> = fetchedResults.flat();
       if (signal.aborted) return;
       const next = propertyScopedData(
         section,
@@ -1224,6 +1306,13 @@ export function LandlordSectionWorkspace({
       if (section === "Settings") {
         const organisation = record(next.settings).organisation;
         const settings = record(organisation);
+        const account = record(accountResponse?.user);
+        setAccountProfile(account);
+        setProfileForm({
+          name: stringValue(account.name, ""),
+          email: stringValue(account.email, ""),
+          phone: stringValue(account.phone, ""),
+        });
         setForm({
           name: stringValue(settings.name, ""),
           country: stringValue(settings.country, "RW"),
@@ -1349,7 +1438,6 @@ export function LandlordSectionWorkspace({
     const inspectionRows = rowsFor(data, "inspections");
     const maintenanceRows = rowsFor(data, "requests");
     const leaseRows = rowsFor(data, "leases");
-    const paymentRows = rowsFor(data, "payments");
     const expenseRows = rowsFor(data, "expenses");
 
     return properties
@@ -1455,43 +1543,26 @@ export function LandlordSectionWorkspace({
         today,
       );
       const rentStatus = rentStatusResult.status;
-      const collected = paymentRows
-        .filter(
-          (payment) =>
-            !payment.reversedAt &&
-            stringValue(payment.receivedAt, "").slice(0, 7) === selectedRentPeriod,
-        )
-        .reduce(
-          (sum, payment) => {
-            const paymentPropertyId = stringValue(
-              nested(payment, "tenancy", "unit", "propertyId"),
-              "",
-            );
-            if (paymentPropertyId) {
-              return paymentPropertyId === propertyId
-                ? sum + amountMinorUnits(payment.amount)
-                : sum;
-            }
-            return sum + rowsFor(payment, "allocations")
-              .filter(
-                (allocation) =>
-                  stringValue(
-                    nested(allocation, "rentCharge", "tenancy", "unit", "propertyId"),
-                    "",
-                  ) === propertyId,
-              )
-              .reduce(
-                (allocationSum, allocation) =>
-                  allocationSum + amountMinorUnits(allocation.allocatedAmount),
-                BigInt(0),
-              );
-          },
-          BigInt(0),
-        );
+      // Rent paid toward this month's charges, whenever it was received. Counting
+      // payments by received date mixed late payments for earlier months (and
+      // advance payments) into the wrong month.
+      const collected = periodCharges.reduce((sum, charge) => {
+        const paid = amountMinorUnits(charge.amount) - amountMinorUnits(charge.balance);
+        return paid > BigInt(0) ? sum + paid : sum;
+      }, BigInt(0));
       const outstanding = periodCharges.reduce(
         (sum, charge) => sum + amountMinorUnits(charge.balance),
         BigInt(0),
       );
+      // Everything still owed on this property across all months, so unpaid
+      // rent from earlier months does not vanish when a new month starts.
+      const arrears = charges
+        .filter(
+          (charge) =>
+            charge.status !== "VOID" &&
+            propertyTenancyIds.has(stringValue(nested(charge, "tenancy", "id"), "")),
+        )
+        .reduce((sum, charge) => sum + amountMinorUnits(charge.balance), BigInt(0));
       const expected = periodTenancies.reduce(
         (sum, tenancy) => {
           const tenancyId = stringValue(tenancy.id, "");
@@ -1688,6 +1759,7 @@ export function LandlordSectionWorkspace({
           `${stringValue(nested(charge, "tenancy", "tenant", "legalName"), "Tenant")} · ${formatAmount(charge.balance, currency)}`,
           "Rent & Deposits",
           unitId,
+          overdueCharge ? "urgent" : undefined,
         );
       }
       for (const deposit of deposits) {
@@ -1849,6 +1921,7 @@ export function LandlordSectionWorkspace({
         expected,
         collected,
         outstanding,
+        arrears,
         expenses,
         overdue,
         openMaintenance,
@@ -1937,6 +2010,7 @@ export function LandlordSectionWorkspace({
         propertyQuickFilter === "all" ||
         (propertyQuickFilter === "outstanding" &&
           (row.outstanding > BigInt(0) ||
+            row.arrears > BigInt(0) ||
             ["OVERDUE", "PARTIAL", "UNPAID"].includes(row.rentStatus))) ||
         (propertyQuickFilter === "vacant" && row.vacant > 0) ||
         (propertyQuickFilter === "expiring" && row.expiringLeases > 0);
@@ -1971,6 +2045,7 @@ export function LandlordSectionWorkspace({
       expected: totals.expected + row.expected,
       collected: totals.collected + row.collected,
       outstanding: totals.outstanding + row.outstanding,
+      arrears: totals.arrears + row.arrears,
       maintenance: totals.maintenance + row.openMaintenance,
       expiring: totals.expiring + row.expiringLeases,
     }),
@@ -1980,6 +2055,7 @@ export function LandlordSectionWorkspace({
       expected: BigInt(0),
       collected: BigInt(0),
       outstanding: BigInt(0),
+      arrears: BigInt(0),
       maintenance: 0,
       expiring: 0,
     },
@@ -1992,7 +2068,7 @@ export function LandlordSectionWorkspace({
         100,
         Number((portfolioTotals.collected * BigInt(100)) / portfolioTotals.expected),
       )
-    : 100;
+    : 0;
   const visibleMultiUnitIds = visiblePropertyRows
     .filter((row) => row.units > 1)
     .map((row) => row.propertyId);
@@ -2807,7 +2883,7 @@ export function LandlordSectionWorkspace({
               };
           label = editingId
             ? "Team member updated"
-            : "Invitation email sent. The collaborator can register or sign in to join.";
+            : "Invitation submitted to the email provider. Ask the collaborator to check spam if it doesn't arrive.";
           break;
         case "Settings":
           path = "settings";
@@ -3435,6 +3511,150 @@ export function LandlordSectionWorkspace({
       : section === "Rent & Deposits" || section === "Expenses" || section === "Utilities"
         ? canManageFinancialRecords
         : canManageRecords;
+  const canManageSettings = ["OWNER", "ADMIN"].includes(role);
+  const settingsAuditLogs = rowsFor(record(data.settings), "auditLogs");
+  const filteredSettingsAuditLogs = settingsAuditLogs.filter((log) => {
+    const actor = record(log.user);
+    const searchable = [
+      log.action,
+      log.entityType,
+      log.entityId,
+      actor.name,
+      actor.email,
+      log.createdAt,
+    ].map((value) => stringValue(value, "")).join(" ").toLowerCase();
+    return searchable.includes(auditSearch.trim().toLowerCase());
+  });
+  const passwordValidationMessage = passwordValidationError ??
+    (passwordForm.newPassword && passwordForm.newPassword.length < 8
+      ? "New password must contain at least 8 characters."
+      : passwordForm.confirmPassword &&
+          passwordForm.newPassword !== passwordForm.confirmPassword
+        ? "New password and confirmation do not match."
+        : null);
+  async function saveAccountProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const result = await apiRequest<{ message?: string }>("/auth/profile", {
+        method: "PATCH",
+        body: JSON.stringify(profileForm),
+      });
+      setAccountProfile((current) => ({ ...current, ...profileForm }));
+      setSuccess(result.message ?? "Profile saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your profile could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function savePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (passwordForm.newPassword.length < 8) {
+      setPasswordValidationError("New password must contain at least 8 characters.");
+      return;
+    }
+    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
+      setPasswordValidationError("New password and confirmation do not match.");
+      return;
+    }
+    setPasswordValidationError(null);
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const result = await apiRequest<{ message?: string }>("/auth/password", {
+        method: "PATCH",
+        body: JSON.stringify({
+          currentPassword: passwordForm.currentPassword,
+          newPassword: passwordForm.newPassword,
+        }),
+      });
+      setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
+      setSuccess(result.message ?? "Password updated successfully");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your password could not be updated.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function saveOrganisationSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiRequest(`${base}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: form.name,
+          country: form.country,
+          currency: form.currency,
+        }),
+      });
+      setSuccess("Organisation settings saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Organisation settings could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function saveLandlordProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiRequest(`${base}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          landlordLegalName: form.landlordLegalName,
+          landlordId: form.landlordId,
+          landlordIdPlace: form.landlordIdPlace,
+          landlordTel: form.landlordTel,
+        }),
+      });
+      setSuccess("Landlord profile saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "The landlord profile could not be saved.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
   const canCreateCurrentRecord =
     canManageCurrentRecords &&
     (section !== "Properties" ||
@@ -3574,6 +3794,18 @@ export function LandlordSectionWorkspace({
       tenancy ? 1 : 0,
       portfolioToday,
     );
+    // Unpaid rent from months before the selected one, so a tenant who still
+    // owes last month is not shown as fine once a new month begins.
+    const priorArrears = tenancyId
+      ? charges
+          .filter(
+            (charge) =>
+              stringValue(nested(charge, "tenancy", "id"), "") === tenancyId &&
+              charge.status !== "VOID" &&
+              stringValue(charge.period, "") < selectedRentPeriod,
+          )
+          .reduce((sum, charge) => sum + amountMinorUnits(charge.balance), BigInt(0))
+      : BigInt(0);
     const deposit = deposits.find(
       (item) =>
         stringValue(nested(item, "tenancy", "id"), "") === tenancyId,
@@ -3618,6 +3850,7 @@ export function LandlordSectionWorkspace({
           unit.rentAmount,
       ),
       balance,
+      priorArrears,
       rentStatus: rentStatusResult.status,
       rentStatusDetail: rentStatusResult.detail,
       depositHeld: amountMinorUnits(deposit?.heldBalance ?? deposit?.receivedAmount),
@@ -3640,14 +3873,37 @@ export function LandlordSectionWorkspace({
   const actionAttentionItems = actionPropertyRow?.attentionItems.filter((item) =>
     !actionUnitId || item.unitId === actionUnitId,
   ) ?? [];
-  const actionNeededItems = actionPropertyRow?.actionItems.filter((item) =>
+  const actionNeededItems = (actionPropertyRow?.actionItems.filter((item) =>
     !actionUnitId || item.unitId === actionUnitId,
-  ) ?? [];
+  ) ?? []).sort((left, right) =>
+    Number(right.tone === "urgent") - Number(left.tone === "urgent"),
+  );
   return (
     <div
       className={`landlord-section${section === "Properties" ? " is-properties-section" : ""}${propertyAction?.type === "manage-property" || propertyAction?.type === "manage" ? " is-property-action-page" : ""}`}
     >
-      {(section !== "Properties" || propertyView !== "properties") && (
+      {section === "Settings" && (
+        <header className="settings-page-header">
+          <div className="settings-page-header-copy">
+            <span className="settings-workspace-badge">
+              <i aria-hidden="true" />
+              PropEase
+            </span>
+            <h1>Settings</h1>
+            <p>Manage your profile, password, and workspace preferences</p>
+          </div>
+          <button
+            className="settings-refresh-button"
+            type="button"
+            onClick={() => setRefreshKey((key) => key + 1)}
+            disabled={loading}
+          >
+            <RefreshCw size={15} aria-hidden="true" />
+            Refresh
+          </button>
+        </header>
+      )}
+      {section !== "Settings" && (section !== "Properties" || propertyView !== "properties") && (
       <div className="dashboard-heading-row">
         <div>
           {section !== "Team" && (
@@ -3724,7 +3980,7 @@ export function LandlordSectionWorkspace({
       {loadError && <div className="landlord-alert is-error" role="alert">{loadError}</div>}
       {(error || success) && (
         <div
-          className={`landlord-alert landlord-feedback-toast ${error ? "is-error" : "is-success"}`}
+          className={`landlord-alert landlord-feedback-toast${section === "Settings" && !error ? " is-settings-toast" : ""} ${error ? "is-error" : "is-success"}`}
           role={error ? "alert" : "status"}
         >
           {success && <Check size={16} aria-hidden="true" />}
@@ -3947,11 +4203,15 @@ export function LandlordSectionWorkspace({
                     <span className="property-portfolio-kpi-icon is-positive"><Banknote size={17} aria-hidden="true" /></span>
                   </div>
                   <strong className="tabular-nums">{formatAmount(portfolioTotals.collected, currency)}</strong>
-                  <p>
-                    Received in {rentPeriodLabel(selectedRentPeriod)} · of {formatAmount(portfolioTotals.expected, currency)} expected
-                    <b>{collectionRate}%</b>
-                  </p>
-                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% rent collected in ${rentPeriodLabel(selectedRentPeriod)}`}>
+                  {portfolioTotals.expected > BigInt(0) ? (
+                    <p>
+                      Paid toward {rentPeriodLabel(selectedRentPeriod)} rent · of {formatAmount(portfolioTotals.expected, currency)} expected
+                      <b>{collectionRate}%</b>
+                    </p>
+                  ) : (
+                    <p>No rent expected for {rentPeriodLabel(selectedRentPeriod)}</p>
+                  )}
+                  <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% of ${rentPeriodLabel(selectedRentPeriod)} rent collected`}>
                     <span style={{ width: `${collectionRate}%` }} />
                   </div>
                 </article>
@@ -3960,10 +4220,12 @@ export function LandlordSectionWorkspace({
                     <span>Rent Outstanding</span>
                     <span className="property-portfolio-kpi-icon is-warning"><CalendarDays size={17} aria-hidden="true" /></span>
                   </div>
-                  <strong className="is-arrears tabular-nums">{formatAmount(portfolioTotals.outstanding, currency)}</strong>
+                  <strong className={`tabular-nums${portfolioTotals.arrears > BigInt(0) ? " is-arrears" : ""}`}>{formatAmount(portfolioTotals.arrears, currency)}</strong>
                   <p>
-                    {rentPeriodLabel(selectedRentPeriod)} · {portfolioRows.filter((row) => row.outstanding > BigInt(0)).length} properties with a balance
-                    {portfolioTotals.outstanding > BigInt(0) && (
+                    {portfolioTotals.arrears > BigInt(0)
+                      ? `${formatAmount(portfolioTotals.outstanding, currency)} for ${rentPeriodLabel(selectedRentPeriod)}${portfolioTotals.arrears > portfolioTotals.outstanding ? ` · ${formatAmount(portfolioTotals.arrears - portfolioTotals.outstanding, currency)} from earlier months` : ""}`
+                      : "All rent is paid up"}
+                    {portfolioTotals.arrears > BigInt(0) && (
                       <button
                         type="button"
                         onClick={() => {
@@ -3983,7 +4245,7 @@ export function LandlordSectionWorkspace({
                   </div>
                   <div className="property-portfolio-alert-metrics">
                     <span><strong>{portfolioTotals.maintenance}</strong><small>tickets</small></span>
-                    <span><strong>{portfolioTotals.expiring}</strong><small>leases expiring</small></span>
+                    <span><strong>{portfolioTotals.expiring}</strong><small>{portfolioTotals.expiring === 1 ? "lease expiring" : "leases expiring"}</small></span>
                   </div>
                   <p>
                     Needs attention this month
@@ -4180,11 +4442,18 @@ export function LandlordSectionWorkspace({
                           (propertyQuickFilter === "expiring" && unit.expiring);
                         return matchesQuery && matchesQuickFilter;
                       });
+                      const isHouse = stringValue(property.type, "").toUpperCase() === "HOUSE";
                       const isMultiUnit = propertyUnits.length > 1;
                       const isExpanded = Boolean(expandedPropertyIds[propertyId]);
                       const occupiedUnits = unitSummaries.filter((unit) => unit.occupied).length;
                       const vacantUnits = unitSummaries.filter((unit) => unit.vacant).length;
                       const primaryUnit = unitSummaries[0];
+                      const houseTenancy = isHouse
+                        ? tenancies.find((tenancy) =>
+                            propertyIdFrom(tenancy) === propertyId &&
+                            ["ACTIVE", "UPCOMING"].includes(stringValue(tenancy.status, "")),
+                          )
+                        : undefined;
                       const rentStatusLabels: Record<PortfolioRow["rentStatus"], string> = {
                         PAID: "Paid",
                         PARTIAL: "Partial",
@@ -4246,7 +4515,9 @@ export function LandlordSectionWorkspace({
                                       ? ` · ${propertyUnits.length} units`
                                       : primaryUnit
                                         ? ` · Unit ${stringValue(primaryUnit.unit.unitNumber, "—")}`
-                                        : " · No units yet"}
+                                        : isHouse
+                                          ? " · Entire house"
+                                          : " · No units yet"}
                                   </small>
                                 </span>
                               </div>
@@ -4264,7 +4535,7 @@ export function LandlordSectionWorkspace({
                                   </strong>
                                   <span className="property-ledger-cell-note">
                                     {vacantUnits} vacant
-                                    {row.expiringLeases > 0 ? ` · ${row.expiringLeases} leases expiring` : ""}
+                                    {row.expiringLeases > 0 ? ` · ${plural(row.expiringLeases, "lease")} expiring` : ""}
                                   </span>
                                 </>
                               ) : primaryUnit ? (
@@ -4290,11 +4561,20 @@ export function LandlordSectionWorkspace({
                                       : ""}
                                   </span>
                                 </>
+                              ) : isHouse && houseTenancy ? (
+                                <>
+                                  <strong>{stringValue(nested(houseTenancy, "tenant", "legalName"), "Tenant assigned")}</strong>
+                                  <span className="property-ledger-cell-note">
+                                    {stringValue(houseTenancy.status, "") === "UPCOMING" ? "Upcoming tenancy" : "Occupied"}
+                                  </span>
+                                </>
                               ) : (
-                                <span className="property-ledger-cell-note">Add a unit to get started</span>
+                                <span className="property-ledger-cell-note">
+                                  {isHouse ? "Entire house · Ready for tenant" : "Add a unit to get started"}
+                                </span>
                               )}
                             </td>
-                            <td className="property-ledger-money-cell" data-label={`Rent & Payment Status · ${rentPeriodLabel(selectedRentPeriod)} (${currency})`}>
+                            <td className="property-ledger-money-cell" data-label={`Rent · ${rentPeriodLabel(selectedRentPeriod)}`}>
                               <strong>
                                 {isMultiUnit
                                   ? `${formatAmount(row.collected, currency)} / ${formatAmount(row.expected, currency)}`
@@ -4320,9 +4600,10 @@ export function LandlordSectionWorkspace({
                                     type="button"
                                     aria-label={`Attention needed for ${stringValue(property.name)}`}
                                     className="property-ledger-maintenance-button"
+                                    title={row.actionItems.map((item) => item.title).join("\n")}
                                     onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                   >
-                                    Attention needed
+                                    {attentionSummary(row.actionItems)}
                                   </button>
                                 ) : (
                                   <span className="property-ledger-maintenance-clear">
@@ -4346,7 +4627,7 @@ export function LandlordSectionWorkspace({
                                     </button>
                                     <button
                                       type="button"
-                                      className="property-row-action-button is-primary"
+                                      className={`property-row-action-button ${isHouse ? "is-primary" : "is-secondary"}`}
                                       aria-expanded={isExpanded}
                                       onClick={() =>
                                         setExpandedPropertyIds((current) => ({
@@ -4421,14 +4702,20 @@ export function LandlordSectionWorkspace({
                                   )
                                 ) : (
                                   <>
-                                    <button
-                                      type="button"
-                                      className="property-row-action-button is-secondary"
-                                      disabled={!canManageCurrentRecords}
-                                      onClick={() => setPropertyAction({ type: "add-unit", propertyId })}
-                                    >
-                                      <Plus size={13} /> Add Unit
-                                    </button>
+                                    {(!isHouse || !houseTenancy) && (
+                                      <button
+                                        type="button"
+                                        className={`property-row-action-button ${isHouse ? "is-primary" : "is-secondary"}`}
+                                        disabled={!canManageCurrentRecords}
+                                        onClick={() => setPropertyAction(
+                                          isHouse
+                                            ? { type: "assign", propertyId }
+                                            : { type: "add-unit", propertyId },
+                                        )}
+                                      >
+                                        {isHouse ? "Assign Tenant" : <><Plus size={13} /> Add Unit</>}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       className="property-row-action-button is-secondary"
@@ -4457,7 +4744,7 @@ export function LandlordSectionWorkspace({
                                     <span className="properties-property-info">
                                       <strong>Unit {stringValue(unit.unit.unitNumber, "—")}</strong>
                                       <small>
-                                        {unit.unit.bedrooms ? `${stringValue(unit.unit.bedrooms)} bedrooms` : "Rental unit"}
+                                        {unit.unit.bedrooms ? plural(Number(unit.unit.bedrooms), "bedroom") : "Rental unit"}
                                         {unit.unit.floor ? ` · Floor ${stringValue(unit.unit.floor)}` : ""}
                                       </small>
                                     </span>
@@ -4483,7 +4770,7 @@ export function LandlordSectionWorkspace({
                                     {unit.leaseEndDate ? ` · Ends ${unit.leaseEndDate.slice(0, 10)}` : ""}
                                   </span>
                                 </td>
-                                <td className="property-ledger-money-cell" data-label={`Rent & Payment Status · ${rentPeriodLabel(selectedRentPeriod)} (${currency})`}>
+                                <td className="property-ledger-money-cell" data-label={`Rent · ${rentPeriodLabel(selectedRentPeriod)}`}>
                                   <strong>{formatAmount(unit.rentAmount, currency)}<small> /mo</small></strong>
                                   <span className={`property-ledger-rent-status is-${unit.rentStatus.toLowerCase().replaceAll("_", "-")}`}>
                                     {unit.rentStatus === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
@@ -4492,6 +4779,11 @@ export function LandlordSectionWorkspace({
                                       ? unit.rentStatusDetail ?? unitStatusLabel
                                       : unitStatusLabel}
                                   </span>
+                                  {unit.priorArrears > BigInt(0) && (
+                                    <span className="property-ledger-prior-arrears">
+                                      {formatAmount(unit.priorArrears, currency)} owed from earlier months
+                                    </span>
+                                  )}
                                 </td>
                                 <td data-label="Alerts & Follow-up">
                                   <div className="property-ledger-maintenance">
@@ -4505,8 +4797,9 @@ export function LandlordSectionWorkspace({
                                           propertyId,
                                           unitId: unit.unitId,
                                         })}
+                                        title={unitAttentionItems.map((item) => item.title).join("\n")}
                                       >
-                                        Attention needed
+                                        {attentionSummary(unitAttentionItems)}
                                       </button>
                                     ) : (
                                       <span className="property-ledger-maintenance-clear">
@@ -4592,7 +4885,22 @@ export function LandlordSectionWorkspace({
                       );
                     })}
                     {!visiblePropertyRows.length && (
-                      <tr><td className="properties-empty-cell" colSpan={5}>No properties match those filters.</td></tr>
+                      <tr>
+                        <td className="properties-empty-cell" colSpan={5}>
+                          {portfolioRows.length ? (
+                            "No properties match those filters."
+                          ) : (
+                            <div className="properties-empty-state">
+                              <Building2 size={28} aria-hidden="true" />
+                              <strong>Add your first property</strong>
+                              <p>Add a building or house with its units, then assign tenants and start tracking rent.</p>
+                              <button className="property-ledger-primary-action" type="button" onClick={() => setPropertySetupOpen(true)}>
+                                <Plus size={15} aria-hidden="true" /> Add Property
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -4645,25 +4953,344 @@ export function LandlordSectionWorkspace({
           onSubmitPayment={submitSubscriptionPayment}
         />
       ) : section === "Settings" ? (
-        <section className="landlord-panel">
-          <div className="landlord-panel-heading"><div><h2>Organisation profile</h2><p>These details are shared across this workspace.</p></div></div>
-          <Form fields={[
-            { name: "name", label: "Organisation name", required: true },
-            { name: "country", label: "Country code (ISO 3166-1 alpha-2)", required: true },
-            { name: "currency", label: "Currency code (ISO 4217)", required: true },
-          ]} values={form} onChange={updateField} onSubmit={submit} canEdit={canManageCurrentRecords} saving={saving} submitLabel="Save settings" organisationId={organisationId} />
-          <div className="landlord-panel-heading landlord-subheading">
-            <div><h2>Saved landlord agreement profile</h2><p>Used to prefill the landlord identity details in lease agreements.</p></div>
+        <div className="settings-page-content">
+          <div className="settings-top-grid">
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>User profile</h2>
+                  <p>Your personal account details.</p>
+                </div>
+              </div>
+              <div className="settings-profile-summary">
+                <span className="settings-profile-avatar" aria-hidden="true">
+                  {stringValue(accountProfile.name, "User")
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .map((part) => part.charAt(0).toUpperCase())
+                    .join("") || "U"}
+                </span>
+                <div>
+                  <strong>{stringValue(accountProfile.name, "Account name")}</strong>
+                  <span>{role.replace(/_/g, " ")}</span>
+                  <small>{stringValue(accountProfile.email, "Email address")}</small>
+                </div>
+              </div>
+              <form className="settings-form" onSubmit={saveAccountProfile}>
+                <div className="settings-fields-grid">
+                  <label className="settings-field">
+                    <span>Full name</span>
+                    <input
+                      autoComplete="name"
+                      disabled={saving || loading}
+                      maxLength={160}
+                      minLength={2}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, name: event.target.value }))}
+                      required
+                      value={profileForm.name}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Email address</span>
+                    <input
+                      autoComplete="email"
+                      disabled={saving || loading}
+                      maxLength={320}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, email: event.target.value }))}
+                      required
+                      type="email"
+                      value={profileForm.email}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Phone number</span>
+                    <input
+                      autoComplete="tel"
+                      disabled={saving || loading}
+                      maxLength={32}
+                      onChange={(event) => setProfileForm((current) => ({ ...current, phone: event.target.value }))}
+                      type="tel"
+                      value={profileForm.phone}
+                    />
+                  </label>
+                </div>
+                <div className="settings-form-actions">
+                  <button className="settings-primary-button" disabled={saving || loading} type="submit">
+                    <Check size={16} aria-hidden="true" />
+                    Save profile
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><ShieldCheck size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Change password</h2>
+                  <p>Use at least 8 characters for your new password.</p>
+                </div>
+                <button
+                  aria-pressed={showSettingsPasswords}
+                  className="settings-password-toggle"
+                  onClick={() => setShowSettingsPasswords((visible) => !visible)}
+                  type="button"
+                >
+                  {showSettingsPasswords
+                    ? <EyeOff size={15} aria-hidden="true" />
+                    : <Eye size={15} aria-hidden="true" />}
+                  {showSettingsPasswords ? "Hide" : "Show"}
+                </button>
+              </div>
+              <form className="settings-form" onSubmit={savePassword}>
+                <div className="settings-password-fields">
+                  <label className="settings-field">
+                    <span>Current password</span>
+                    <input
+                      autoComplete="current-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      onChange={(event) => setPasswordForm((current) => ({ ...current, currentPassword: event.target.value }))}
+                      required
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.currentPassword}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>New password</span>
+                    <input
+                      autoComplete="new-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      minLength={8}
+                      onChange={(event) => {
+                        setPasswordValidationError(null);
+                        setPasswordForm((current) => ({ ...current, newPassword: event.target.value }));
+                      }}
+                      required
+                      aria-invalid={Boolean(passwordValidationMessage)}
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.newPassword}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Confirm password</span>
+                    <input
+                      autoComplete="new-password"
+                      disabled={saving || loading}
+                      maxLength={128}
+                      minLength={8}
+                      onChange={(event) => {
+                        setPasswordValidationError(null);
+                        setPasswordForm((current) => ({ ...current, confirmPassword: event.target.value }));
+                      }}
+                      required
+                      aria-invalid={Boolean(passwordValidationMessage)}
+                      type={showSettingsPasswords ? "text" : "password"}
+                      value={passwordForm.confirmPassword}
+                    />
+                  </label>
+                </div>
+                {passwordValidationMessage && (
+                  <p className="settings-inline-error" role="alert">{passwordValidationMessage}</p>
+                )}
+                <div className="settings-form-actions">
+                  <button className="settings-primary-button" disabled={saving || loading} type="submit">
+                    <Check size={16} aria-hidden="true" />
+                    Update password
+                  </button>
+                </div>
+              </form>
+            </section>
           </div>
-          <Form fields={[
-            { name: "landlordLegalName", label: "Landlord's full legal name" },
-            { name: "landlordId", label: "Landlord ID or passport number" },
-            { name: "landlordIdPlace", label: "ID or passport place of issue" },
-            { name: "landlordTel", label: "Landlord telephone" },
-          ]} values={form} onChange={updateField} onSubmit={submit} canEdit={canManageCurrentRecords} saving={saving} submitLabel="Save landlord profile" organisationId={organisationId} />
-          <div className="landlord-panel-heading landlord-subheading"><div><h2>Recent audit activity</h2><p>Recent access and data changes in this organisation.</p></div></div>
-          <RecordList rows={rowsFor(record(data.settings), "auditLogs")} currency={currency} section={section} />
-        </section>
+
+          <section className="settings-card">
+            <div className="settings-card-heading">
+              <span className="settings-card-icon"><Building2 size={18} aria-hidden="true" /></span>
+              <div>
+                <h2>Organisation profile</h2>
+                <p>These details are shared across this workspace.</p>
+              </div>
+            </div>
+            <form className="settings-form" onSubmit={saveOrganisationSettings}>
+              <div className="settings-fields-grid is-three-columns">
+                <label className="settings-field">
+                  <span>Organisation name <i aria-hidden="true">*</i></span>
+                  <input
+                    autoComplete="organization"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={180}
+                    minLength={2}
+                    onChange={(event) => updateField("name", event.target.value)}
+                    required
+                    value={form.name ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Country code (ISO 3166-1 alpha-2) <i aria-hidden="true">*</i></span>
+                  <input
+                    autoCapitalize="characters"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={2}
+                    onChange={(event) => updateField("country", event.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2))}
+                    pattern="[A-Z]{2}"
+                    placeholder="RW"
+                    required
+                    value={form.country ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Currency code (ISO 4217) <i aria-hidden="true">*</i></span>
+                  <input
+                    autoCapitalize="characters"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={3}
+                    onChange={(event) => updateField("currency", event.target.value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3))}
+                    pattern="[A-Z]{3}"
+                    placeholder="RWF"
+                    required
+                    value={form.currency ?? ""}
+                  />
+                </label>
+              </div>
+              {!canManageSettings && (
+                <p className="settings-help-text">Only workspace owners and admins can update organisation settings.</p>
+              )}
+              <div className="settings-form-actions">
+                <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
+                  <Check size={16} aria-hidden="true" />
+                  Save settings
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-heading">
+              <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+              <div>
+                <h2>Saved landlord agreement profile</h2>
+                <p>Used to prefill landlord identity details in lease agreements.</p>
+              </div>
+            </div>
+            <form className="settings-form" onSubmit={saveLandlordProfile}>
+              <div className="settings-fields-grid is-four-columns">
+                <label className="settings-field">
+                  <span>Landlord's full legal name</span>
+                  <input
+                    autoComplete="name"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={180}
+                    onChange={(event) => updateField("landlordLegalName", event.target.value)}
+                    value={form.landlordLegalName ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Landlord ID or passport number</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={80}
+                    onChange={(event) => updateField("landlordId", event.target.value)}
+                    value={form.landlordId ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>ID or passport place of issue</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={120}
+                    onChange={(event) => updateField("landlordIdPlace", event.target.value)}
+                    value={form.landlordIdPlace ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Landlord telephone</span>
+                  <input
+                    autoComplete="tel"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={32}
+                    onChange={(event) => updateField("landlordTel", event.target.value)}
+                    type="tel"
+                    value={form.landlordTel ?? ""}
+                  />
+                </label>
+              </div>
+              <div className="settings-form-actions">
+                <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
+                  <Check size={16} aria-hidden="true" />
+                  Save landlord profile
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className="settings-card settings-audit-card">
+            <div className="settings-audit-heading">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><Activity size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Recent audit activity</h2>
+                  <p>Recent access and data changes in this organisation.</p>
+                </div>
+              </div>
+              <label className="settings-audit-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  aria-label="Filter activity"
+                  onChange={(event) => setAuditSearch(event.target.value)}
+                  placeholder="Filter activity..."
+                  type="search"
+                  value={auditSearch}
+                />
+              </label>
+            </div>
+            <div className="settings-audit-table-wrap">
+              <table className="settings-audit-table">
+                <thead>
+                  <tr><th scope="col">ACTIVITY</th><th scope="col">DETAILS</th></tr>
+                </thead>
+                <tbody>
+                  {filteredSettingsAuditLogs.map((log) => {
+                    const actor = record(log.user);
+                    const actorName = stringValue(actor.name, stringValue(actor.email, "System"));
+                    const actorEmail = stringValue(actor.email, "");
+                    const entityType = stringValue(log.entityType, "record");
+                    const entityId = stringValue(log.entityId, "");
+                    const entityLabel = entityType === "organisation"
+                      ? "Workspace"
+                      : entityType === "user"
+                        ? "Account"
+                        : `${auditActionLabel(entityType)}${entityId ? ` · ${entityId.slice(0, 8)}` : ""}`;
+                    return (
+                      <tr key={stringValue(log.id, `${log.action}-${log.createdAt}`)}>
+                        <td>
+                          <div className="settings-audit-event">
+                            <span className="settings-audit-icon"><Activity size={16} aria-hidden="true" /></span>
+                            <span>
+                              <strong>{auditActionLabel(log.action)}</strong>
+                              <small>{entityLabel} · {actorName}{actorEmail && actorEmail !== actorName ? ` (${actorEmail})` : ""}</small>
+                            </span>
+                          </div>
+                        </td>
+                        <td><span className="settings-audit-date">Date: {dateLabel(log.createdAt)}</span></td>
+                      </tr>
+                    );
+                  })}
+                  {!filteredSettingsAuditLogs.length && (
+                    <tr>
+                      <td className="settings-audit-empty" colSpan={2}>
+                        {auditSearch ? "No activity matches your filter." : "No audit activity yet."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       ) : (
         <div className={`landlord-workspace-grid${unitDetailsOnly ? " is-unit-details-only" : ""}`}>
           <section className="landlord-panel landlord-records-panel">
@@ -5057,8 +5684,8 @@ export function LandlordSectionWorkspace({
           property={actionProperty}
           units={units.filter((unit) => propertyIdFrom(unit) === propertyAction.propertyId)}
           tenancies={tenancies}
-          initialUnitId={propertyAction.unitId}
-          fixedUnitId={propertyAction.unitId}
+          initialUnitId={propertyAction.unitId ?? null}
+          fixedUnitId={propertyAction.unitId ?? null}
           currency={currency}
           onClose={closePropertyAction}
           onComplete={(emailSent) => {
@@ -5188,12 +5815,11 @@ export function LandlordSectionWorkspace({
           }}
           onAssignTenant={(unitId) => {
             const targetUnitId =
-              unitId ?? ("unitId" in propertyAction ? propertyAction.unitId : "");
-            if (!targetUnitId) return;
+              unitId ?? ("unitId" in propertyAction ? propertyAction.unitId : undefined);
             setPropertyAction({
               type: "assign",
               propertyId: propertyAction.propertyId,
-              unitId: targetUnitId,
+              ...(targetUnitId ? { unitId: targetUnitId } : {}),
             });
           }}
           onRequestTermination={(lease) => void requestLeaseTermination(lease)}
@@ -5313,6 +5939,7 @@ type UnitBatchDraft = {
   depositAmount: string;
   bedrooms: string;
   bathrooms: string;
+  sizeSqm: string;
 };
 
 function PaymentReconciliationDialog({
@@ -5758,7 +6385,7 @@ function PropertyActionWorkspace({
       .filter(Boolean),
   ));
   const nextRentPaymentDate = activePropertyLeases
-    .map((lease) => nextMonthlyPaymentDate(stringValue(lease.startDate, "")) ?? "")
+    .map((lease) => nextMonthlyPaymentDate(stringValue(lease.startDate, ""), new Date(), lease.dueDay) ?? "")
     .filter(Boolean)
     .sort((left, right) => left.localeCompare(right))[0] ?? "";
   const openPropertyMaintenance = propertyMaintenance.filter(
@@ -5767,8 +6394,9 @@ function PropertyActionWorkspace({
   const completedPropertyInspectionCount = propertyInspections.filter(
     (inspection) => inspection.status === "COMPLETED",
   ).length;
-  const expectedMonthlyRent = activePropertyUnits.reduce(
-    (total, row) => total + amountMinorUnits(row.rentAmount),
+  // Rent from active leases only; vacant units are not expected to pay.
+  const expectedMonthlyRent = activePropertyLeases.reduce(
+    (total, lease) => total + amountMinorUnits(lease.rentAmount),
     BigInt(0),
   );
   const outstandingPropertyBalance = propertyRentCharges
@@ -5803,7 +6431,7 @@ function PropertyActionWorkspace({
       {
         id: `lease-${stringValue(lease.id, "")}`,
         kind: "lease",
-        title: `Lease ${leaseStatusLabel(stringValue(lease.status, ""))}`,
+        title: leaseActivityTitle(stringValue(lease.status, "")),
         detail: `${stringValue(nested(lease, "tenancy", "tenant", "legalName"), "Tenant")} · Unit ${stringValue(nested(lease, "tenancy", "unit", "unitNumber"), "Rental space")}`,
       },
       lease.updatedAt,
@@ -5936,12 +6564,15 @@ function PropertyActionWorkspace({
   const [showRentRejectionForm, setShowRentRejectionForm] = useState(false);
   const [rentPaymentRejectionReason, setRentPaymentRejectionReason] = useState("");
   const [unitRows, setUnitRows] = useState<UnitBatchDraft[]>(() => [{
-    unitNumber: "",
+    unitNumber: stringValue(property.type, "").toUpperCase() === "HOUSE"
+      ? "Main Residence"
+      : "",
     floor: "",
     rentAmount: String(templateUnit?.rentAmount ?? ""),
     depositAmount: String(templateUnit?.depositAmount ?? "0"),
     bedrooms: "",
     bathrooms: "",
+    sizeSqm: "",
   }]);
   const [rentForm, setRentForm] = useState(() => ({
     amount: (() => {
@@ -6003,6 +6634,11 @@ function PropertyActionWorkspace({
   }));
   const isHouse = stringValue(property.type, "").toUpperCase() === "HOUSE";
   const isCommercial = stringValue(property.type, "").toUpperCase() === "COMMERCIAL";
+  const hasCurrentHouseTenancy = isHouse && rowsFor(data, "tenancies").some(
+    (tenancy) =>
+      propertyIdFrom(tenancy) === action.propertyId &&
+      ["ACTIVE", "UPCOMING"].includes(stringValue(tenancy.status, "")),
+  );
   const houseBedrooms = isHouse ? stringValue(activePropertyUnits[0]?.bedrooms, "") : "";
   const houseBathrooms = isHouse ? stringValue(activePropertyUnits[0]?.bathrooms, "") : "";
   const hasLease = Boolean(details?.activeTenancy || details?.upcomingTenancy);
@@ -6177,6 +6813,135 @@ function PropertyActionWorkspace({
       utilityArrangement: stringValue(unit?.utilityArrangement, ""),
     });
     setUnitEditOpen(true);
+  }
+
+  function renderUnitEditForm() {
+    return (
+      <form className="property-action-form unit-edit-form" onSubmit={(event) => void saveUnitDetails(event)}>
+        <div className="property-setup-content">
+          <h3>{isHouse ? "Edit house details" : "Edit rental unit"}</h3>
+          {hasLease && (
+            <p className="property-action-empty">
+              Rent and deposit are locked while an active or upcoming lease is in place. Physical details remain editable.
+            </p>
+          )}
+          <div className="landlord-form-grid">
+            {!isHouse && (
+              <>
+                <label className="landlord-field">
+                  <span>Unit name / number</span>
+                  <input
+                    required
+                    maxLength={80}
+                    value={unitEditForm.unitNumber}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, unitNumber: event.target.value }))}
+                  />
+                </label>
+                <label className="landlord-field">
+                  <span>Floor</span>
+                  <input
+                    maxLength={40}
+                    value={unitEditForm.floor}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, floor: event.target.value }))}
+                  />
+                </label>
+              </>
+            )}
+            {!isCommercial && (
+              <>
+                <label className="landlord-field">
+                  <span>Bedrooms{isHouse ? " *" : ""}</span>
+                  <input
+                    required={isHouse}
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={unitEditForm.bedrooms}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, bedrooms: event.target.value }))}
+                  />
+                </label>
+                <label className="landlord-field">
+                  <span>Bathrooms{isHouse ? " *" : ""}</span>
+                  <input
+                    required={isHouse}
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={unitEditForm.bathrooms}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, bathrooms: event.target.value }))}
+                  />
+                </label>
+              </>
+            )}
+            <label className="landlord-field">
+              <span>Area (m²){isHouse ? " *" : ""}</span>
+              <input
+                required={isHouse}
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={unitEditForm.sizeSqm}
+                onChange={(event) => setUnitEditForm((current) => ({ ...current, sizeSqm: event.target.value }))}
+              />
+            </label>
+            {!hasLease && (
+              <>
+                <label className="landlord-field">
+                  <span>Monthly asking rent ({currency})</span>
+                  <input
+                    required
+                    type="number"
+                    min={currency === "RWF" ? "1" : "0.01"}
+                    step={currency === "RWF" ? "1" : "0.01"}
+                    value={unitEditForm.rentAmount}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, rentAmount: event.target.value }))}
+                  />
+                </label>
+                <label className="landlord-field">
+                  <span>Required deposit ({currency})</span>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    step={currency === "RWF" ? "1" : "0.01"}
+                    value={unitEditForm.depositAmount}
+                    onChange={(event) => setUnitEditForm((current) => ({ ...current, depositAmount: event.target.value }))}
+                  />
+                </label>
+              </>
+            )}
+            <label className="landlord-field">
+              <span>Utility arrangement</span>
+              <input
+                maxLength={120}
+                value={unitEditForm.utilityArrangement}
+                onChange={(event) => setUnitEditForm((current) => ({ ...current, utilityArrangement: event.target.value }))}
+              />
+            </label>
+          </div>
+          {unitEditError && <p className="property-onboarding-error" role="alert">{unitEditError}</p>}
+        </div>
+        <footer className="landlord-form-actions">
+          <button
+            className="dashboard-secondary-button"
+            type="button"
+            disabled={unitEditSaving}
+            onClick={() => {
+              setUnitEditOpen(false);
+              setUnitEditError(null);
+            }}
+          >
+            Cancel
+          </button>
+          <button className="dashboard-primary-button" type="submit" disabled={unitEditSaving || !canEdit}>
+            {unitEditSaving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Check size={15} />}
+            {unitEditSaving ? "Saving…" : "Save details"}
+          </button>
+        </footer>
+      </form>
+    );
   }
 
   useEffect(() => {
@@ -6635,9 +7400,25 @@ function PropertyActionWorkspace({
     setSaving(true);
     setError(null);
     try {
+      if (isHouse && unitRows.length !== 1) {
+        throw new Error("A house can only have one Main Residence rental space.");
+      }
       const units = unitRows.map((row, index) => {
         if (!row.unitNumber.trim() || !row.rentAmount.trim() || !row.depositAmount.trim()) {
           throw new Error(`Complete the unit number, rent and deposit for Unit ${index + 1}.`);
+        }
+        if (
+          isHouse &&
+          (!row.bedrooms.trim() ||
+            !row.bathrooms.trim() ||
+            !/^\d+$/.test(row.bedrooms) ||
+            Number(row.bedrooms) > 100 ||
+            !/^\d+$/.test(row.bathrooms) ||
+            Number(row.bathrooms) > 100 ||
+            !/^\d{1,8}(\.\d{1,2})?$/.test(row.sizeSqm) ||
+            Number(row.sizeSqm) <= 0)
+        ) {
+          throw new Error("Enter whole-number bedrooms and bathrooms and a positive house size.");
         }
         return {
           unitNumber: row.unitNumber.trim(),
@@ -6646,6 +7427,7 @@ function PropertyActionWorkspace({
           ...(row.floor.trim() ? { floor: row.floor.trim() } : {}),
           ...(row.bedrooms ? { bedrooms: Number(row.bedrooms) } : {}),
           ...(row.bathrooms ? { bathrooms: Number(row.bathrooms) } : {}),
+          ...(row.sizeSqm.trim() ? { sizeSqm: row.sizeSqm.trim() } : {}),
         };
       });
       await apiRequest(`${base}/properties/${action.propertyId}/units/batch`, {
@@ -7002,16 +7784,41 @@ function PropertyActionWorkspace({
                   {scopedUnitId ? "Edit details" : "Edit property"}
                 </button>
               )}
-              {canEdit && !isHouse && !scopedUnitId && (
-                <button
-                  type="button"
-                  className="property-manage-add-action"
-                  onClick={onAddUnit}
-                >
-                  <Plus size={15} />
-                  Add unit
-                </button>
+              {canEdit && !scopedUnitId && (
+                isHouse && activePropertyUnits.length === 0 && !hasCurrentHouseTenancy ? (
+                  <button
+                    type="button"
+                    className="property-manage-add-action"
+                    onClick={() => onAssignTenant()}
+                  >
+                    <Users size={15} />
+                    Assign tenant
+                  </button>
+                ) : !isHouse ? (
+                  <button
+                    type="button"
+                    className="property-manage-add-action"
+                    onClick={onAddUnit}
+                  >
+                    <Plus size={15} />
+                    Add unit
+                  </button>
+                ) : null
               )}
+              {canEdit &&
+                scopedUnitId &&
+                !details?.activeTenancy &&
+                !details?.upcomingTenancy &&
+                !["ARCHIVED", "UNAVAILABLE"].includes(stringValue(unit?.status, "")) && (
+                  <button
+                    type="button"
+                    className="property-manage-add-action"
+                    onClick={() => onAssignTenant()}
+                  >
+                    <Users size={15} />
+                    Assign tenant
+                  </button>
+                )}
               <button
                 type="button"
                 className={`unit-manage-notifications${tab === "notifications" ? " is-active" : ""}`}
@@ -7110,20 +7917,23 @@ function PropertyActionWorkspace({
               <div className="property-setup-unit-list">
                 {unitRows.map((row, index) => (
                   <fieldset className="property-setup-unit" key={`new-unit-${index}`}>
-                    <legend>Unit {index + 1}</legend>
+                    <legend>{isHouse ? "Main Residence" : `Unit ${index + 1}`}</legend>
                     <div className="landlord-form-grid">
                       <label className="landlord-field"><span>Unit name / number</span><input required value={row.unitNumber} onChange={(event) => updateUnitField(index, "unitNumber", event.target.value)} placeholder="e.g. Unit B3" /></label>
                       <label className="landlord-field"><span>Floor</span><input value={row.floor} onChange={(event) => updateUnitField(index, "floor", event.target.value)} placeholder="Optional" /></label>
                       <label className="landlord-field"><span>Monthly rent ({currency})</span><input required inputMode="decimal" step={currency === "RWF" ? "1" : "0.01"} value={row.rentAmount} onChange={(event) => updateUnitField(index, "rentAmount", event.target.value)} /></label>
                       <label className="landlord-field"><span>Security deposit ({currency})</span><input required inputMode="decimal" step={currency === "RWF" ? "1" : "0.01"} value={row.depositAmount} onChange={(event) => updateUnitField(index, "depositAmount", event.target.value)} /></label>
-                      <label className="landlord-field"><span>Bedrooms</span><input type="number" min="0" max="100" value={row.bedrooms} onChange={(event) => updateUnitField(index, "bedrooms", event.target.value)} /></label>
-                      <label className="landlord-field"><span>Bathrooms</span><input type="number" min="0" max="100" value={row.bathrooms} onChange={(event) => updateUnitField(index, "bathrooms", event.target.value)} /></label>
+                      <label className="landlord-field"><span>Bedrooms{isHouse ? " *" : ""}</span><input type="number" min="0" max="100" required={isHouse} value={row.bedrooms} onChange={(event) => updateUnitField(index, "bedrooms", event.target.value)} /></label>
+                      <label className="landlord-field"><span>Bathrooms{isHouse ? " *" : ""}</span><input type="number" min="0" max="100" required={isHouse} value={row.bathrooms} onChange={(event) => updateUnitField(index, "bathrooms", event.target.value)} /></label>
+                      {isHouse && (
+                        <label className="landlord-field"><span>Size (m²) *</span><input type="number" min="0.01" step="0.01" required value={row.sizeSqm} onChange={(event) => updateUnitField(index, "sizeSqm", event.target.value)} /></label>
+                      )}
                     </div>
-                    {unitRows.length > 1 && <button className="property-setup-remove-unit" type="button" onClick={() => setUnitRows((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}><Trash2 size={13} /> Remove unit</button>}
+                    {!isHouse && unitRows.length > 1 && <button className="property-setup-remove-unit" type="button" onClick={() => setUnitRows((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}><Trash2 size={13} /> Remove unit</button>}
                   </fieldset>
                 ))}
               </div>
-              <button
+              {!isHouse && <button
                 className="property-setup-add-unit"
                 type="button"
                 onClick={() => setUnitRows((rows) => [...rows, {
@@ -7133,10 +7943,11 @@ function PropertyActionWorkspace({
                   depositAmount: String(templateUnit?.depositAmount ?? "0"),
                   bedrooms: "",
                   bathrooms: "",
+                  sizeSqm: "",
                 }])}
               >
                 <Plus size={14} /> Add another unit
-              </button>
+              </button>}
             </div>
             {error && <p className="property-onboarding-error" role="alert">{error}</p>}
             <footer className="landlord-form-actions">
@@ -7619,6 +8430,7 @@ function PropertyActionWorkspace({
             </div>
             <div className="property-action-manager-content property-manage-content">
               {tab === "overview" && (
+                scopedUnitId && unitEditOpen ? renderUnitEditForm() : (
                 <div className="unit-overview">
                   <section
                     className="property-manager-action-cards"
@@ -7627,7 +8439,7 @@ function PropertyActionWorkspace({
                     <article className="property-manager-action-card">
                       <div className="property-manager-action-card-heading">
                         <span className="property-manager-action-icon"><CircleDollarSign size={17} /></span>
-                        <span>MONTHLY RENT</span>
+                        <span>Monthly rent</span>
                         {nextRentPaymentDate && (
                           <span className="property-manager-next-payment">
                             Next payment {dateLabel(nextRentPaymentDate)}
@@ -7648,7 +8460,7 @@ function PropertyActionWorkspace({
                     <article className="property-manager-action-card">
                       <div className="property-manager-action-card-heading">
                         <span className="property-manager-action-icon"><ClipboardCheck size={17} /></span>
-                        <span>INSPECTIONS</span>
+                        <span>Inspections</span>
                       </div>
                       <strong>{propertyInspections.length} {propertyInspections.length === 1 ? "Record" : "Records"}</strong>
                       <p>
@@ -7662,7 +8474,7 @@ function PropertyActionWorkspace({
                     <article className="property-manager-action-card">
                       <div className="property-manager-action-card-heading">
                         <span className="property-manager-action-icon"><Wrench size={17} /></span>
-                        <span>MAINTENANCE</span>
+                        <span>Maintenance</span>
                       </div>
                       <strong>{openPropertyMaintenance.length} Open {openPropertyMaintenance.length === 1 ? "Request" : "Requests"}</strong>
                       <p>{propertyMaintenance.length} total requests</p>
@@ -7673,7 +8485,7 @@ function PropertyActionWorkspace({
                     <article className="property-manager-action-card">
                       <div className="property-manager-action-card-heading">
                         <span className="property-manager-action-icon"><FileText size={17} /></span>
-                        <span>ACTIVE LEASES</span>
+                        <span>Active leases</span>
                       </div>
                       <strong>{activePropertyLeases.length} {activePropertyLeases.length === 1 ? "Lease" : "Leases"}</strong>
                       <p>
@@ -7733,6 +8545,7 @@ function PropertyActionWorkspace({
                     </section>
                   </div>
                 </div>
+                )
               )}
               {tab === "activity" && (
                 <div className="property-management-record-list">
@@ -8288,132 +9101,7 @@ function PropertyActionWorkspace({
                 />
               )}
               {tab === "overview" && (
-                unitEditOpen ? (
-                  <form className="property-action-form unit-edit-form" onSubmit={(event) => void saveUnitDetails(event)}>
-                    <div className="property-setup-content">
-                      <h3>{isHouse ? "Edit house details" : "Edit rental unit"}</h3>
-                      {hasLease && (
-                        <p className="property-action-empty">
-                          Rent and deposit are locked while an active or upcoming lease is in place. Physical details remain editable.
-                        </p>
-                      )}
-                      <div className="landlord-form-grid">
-                        {!isHouse && (
-                          <>
-                            <label className="landlord-field">
-                              <span>Unit name / number</span>
-                              <input
-                                required
-                                maxLength={80}
-                                value={unitEditForm.unitNumber}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, unitNumber: event.target.value }))}
-                              />
-                            </label>
-                            <label className="landlord-field">
-                              <span>Floor</span>
-                              <input
-                                maxLength={40}
-                                value={unitEditForm.floor}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, floor: event.target.value }))}
-                              />
-                            </label>
-                          </>
-                        )}
-                        {!isCommercial && (
-                          <>
-                            <label className="landlord-field">
-                              <span>Bedrooms{isHouse ? " *" : ""}</span>
-                              <input
-                                required={isHouse}
-                                type="number"
-                                min="0"
-                                max="100"
-                                step="1"
-                                value={unitEditForm.bedrooms}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, bedrooms: event.target.value }))}
-                              />
-                            </label>
-                            <label className="landlord-field">
-                              <span>Bathrooms{isHouse ? " *" : ""}</span>
-                              <input
-                                required={isHouse}
-                                type="number"
-                                min="0"
-                                max="100"
-                                step="1"
-                                value={unitEditForm.bathrooms}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, bathrooms: event.target.value }))}
-                              />
-                            </label>
-                          </>
-                        )}
-                        <label className="landlord-field">
-                          <span>Area (m²){isHouse ? " *" : ""}</span>
-                          <input
-                            required={isHouse}
-                            type="number"
-                            min="0.01"
-                            step="0.01"
-                            value={unitEditForm.sizeSqm}
-                            onChange={(event) => setUnitEditForm((current) => ({ ...current, sizeSqm: event.target.value }))}
-                          />
-                        </label>
-                        {!hasLease && (
-                          <>
-                            <label className="landlord-field">
-                              <span>Monthly asking rent ({currency})</span>
-                              <input
-                                required
-                                type="number"
-                                min={currency === "RWF" ? "1" : "0.01"}
-                                step={currency === "RWF" ? "1" : "0.01"}
-                                value={unitEditForm.rentAmount}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, rentAmount: event.target.value }))}
-                              />
-                            </label>
-                            <label className="landlord-field">
-                              <span>Required deposit ({currency})</span>
-                              <input
-                                required
-                                type="number"
-                                min="0"
-                                step={currency === "RWF" ? "1" : "0.01"}
-                                value={unitEditForm.depositAmount}
-                                onChange={(event) => setUnitEditForm((current) => ({ ...current, depositAmount: event.target.value }))}
-                              />
-                            </label>
-                          </>
-                        )}
-                        <label className="landlord-field">
-                          <span>Utility arrangement</span>
-                          <input
-                            maxLength={120}
-                            value={unitEditForm.utilityArrangement}
-                            onChange={(event) => setUnitEditForm((current) => ({ ...current, utilityArrangement: event.target.value }))}
-                          />
-                        </label>
-                      </div>
-                      {unitEditError && <p className="property-onboarding-error" role="alert">{unitEditError}</p>}
-                    </div>
-                    <footer className="landlord-form-actions">
-                      <button
-                        className="dashboard-secondary-button"
-                        type="button"
-                        disabled={unitEditSaving}
-                        onClick={() => {
-                          setUnitEditOpen(false);
-                          setUnitEditError(null);
-                        }}
-                      >
-                        Cancel
-                      </button>
-                      <button className="dashboard-primary-button" type="submit" disabled={unitEditSaving || !canEdit}>
-                        {unitEditSaving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Check size={15} />}
-                        {unitEditSaving ? "Saving…" : "Save details"}
-                      </button>
-                    </footer>
-                  </form>
-                ) : (
+                unitEditOpen ? renderUnitEditForm() : (
                   <div className="unit-overview">
                     {!details.activeTenancy && !details.upcomingTenancy && (
                       <section className="unit-vacancy-banner">
@@ -9471,7 +10159,7 @@ function TenantLeaseOnboardingDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [previewing, setPreviewing] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewDocument, setPreviewDocument] = useState<LeaseAgreementDocumentData | null>(null);
   const [previewReady, setPreviewReady] = useState(false);
   const [agreementStage, setAgreementStage] = useState(0);
   const [autoAdvance, setAutoAdvance] = useState(true);
@@ -9480,9 +10168,26 @@ function TenantLeaseOnboardingDialog({
   const suppressAutoAdvanceStageRef = useRef<number | null>(null);
   const [autoAdvanceToast, setAutoAdvanceToast] = useState("");
   const [savedLandlordProfile, setSavedLandlordProfile] = useState<SavedLandlordProfile | null>(null);
+  const [organisationType, setOrganisationType] = useState("");
   const [profileLoading, setProfileLoading] = useState(true);
   const [profileError, setProfileError] = useState("");
-  const [agreementValues, setAgreementValues] = useState(() => defaultLeaseAgreementValues(currency));
+  const [draftLoaded, setDraftLoaded] = useState(false);
+  const [draftStatus, setDraftStatus] = useState("Checking for a saved draft…");
+  const [draftError, setDraftError] = useState("");
+  const [draftRestoreError, setDraftRestoreError] = useState("");
+  const [isOnline, setIsOnline] = useState(true);
+  const leaseWasSentRef = useRef(false);
+  const [agreementValues, setAgreementValues] = useState<LeaseAgreementFormValues>(() => ({
+    ...defaultLeaseAgreementValues(currency),
+    tenantId: stringValue(
+      initialTenant?.idOrPassportNumber ?? initialTenant?.tenantId,
+      "",
+    ),
+    tenantIdPlace: stringValue(
+      initialTenant?.idPlaceOfIssue ?? initialTenant?.tenantIdPlace,
+      "",
+    ),
+  }));
   const formRef = useRef<HTMLFormElement>(null);
   const today = new Date().toISOString().slice(0, 10);
   const yearAhead = `${new Date().getFullYear() + 1}-${today.slice(5)}`;
@@ -9495,6 +10200,14 @@ function TenantLeaseOnboardingDialog({
     legalName: stringValue(initialTenant?.legalName, ""),
     email: stringValue(initialTenant?.email, ""),
     phone: stringValue(initialTenant?.phone, ""),
+    tenantId: stringValue(
+      initialTenant?.idOrPassportNumber ?? initialTenant?.tenantId,
+      "",
+    ),
+    tenantIdPlace: stringValue(
+      initialTenant?.idPlaceOfIssue ?? initialTenant?.tenantIdPlace,
+      "",
+    ),
     emergencyContactName: stringValue(initialTenant?.emergencyContactName, ""),
     emergencyContactPhone: stringValue(initialTenant?.emergencyContactPhone, ""),
     moveInDate: stringValue(existingTenancy?.moveInDate, today).slice(0, 10),
@@ -9507,6 +10220,15 @@ function TenantLeaseOnboardingDialog({
     terms: "",
   });
   const propertyId = stringValue(property.id, "");
+  const draftStorageKey = [
+    "propease",
+    "lease-draft",
+    "v1",
+    organisationId,
+    propertyId,
+    stringValue(existingTenancy?.id, fixedUnitId ?? initialUnitId ?? "property"),
+    stringValue(initialTenant?.id, "new-tenant"),
+  ].join(":");
   const availableUnits = units.filter((unit) =>
     unit.status === "AVAILABLE" &&
     !tenancies.some(
@@ -9515,7 +10237,13 @@ function TenantLeaseOnboardingDialog({
         ["ACTIVE", "UPCOMING"].includes(stringValue(tenancy.status, "")),
     ),
   );
-  const standalone = units.length === 0 || (isExistingTenancy && !nested(existingTenancy, "unit", "id"));
+  const isStandaloneHouse =
+    stringValue(property.type, "").toUpperCase() === "HOUSE" &&
+    !units.some((unit) => unit.status !== "ARCHIVED");
+  const standalone =
+    units.length === 0 ||
+    isStandaloneHouse ||
+    (isExistingTenancy && !nested(existingTenancy, "unit", "id"));
   const existingUnit = nested(existingTenancy, "unit");
   const selectedUnit = fixedUnitId
     ? fixedUnit
@@ -9527,7 +10255,7 @@ function TenantLeaseOnboardingDialog({
       setEditedStage(null);
       return;
     }
-    if (getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length) {
+    if (getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency, managementMode).length) {
       setEditedStage(agreementStage);
     }
   }
@@ -9541,27 +10269,175 @@ function TenantLeaseOnboardingDialog({
         ? { dueDay: String(leaseActivationDay(value) ?? "") }
         : {}),
     }));
+    if (name === "tenantId" || name === "tenantIdPlace") {
+      setAgreementValues((current) => ({ ...current, [name]: value }));
+    }
   };
   function invalidatePreview() {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(null);
+    setPreviewDocument(null);
     setPreviewReady(false);
   }
   function updateAgreement(name: string, value: string) {
     invalidatePreview();
     markAgreementStageEdited();
     setAgreementValues((current) => ({ ...current, [name]: value }));
+    if (name === "tenantId" || name === "tenantIdPlace") {
+      setValues((current) => ({ ...current, [name]: value }));
+    }
   }
-  const tenantStep = fixedUnitId || isExistingTenancy ? 0 : 1;
+  const tenantStep = fixedUnitId || isExistingTenancy || isStandaloneHouse ? 0 : 1;
   const agreementStep = tenantStep + 1;
   const reviewStep = agreementStep + 1;
-  const steps = fixedUnitId || isExistingTenancy
-    ? ["Tenant details", "Lease & agreement", "Preview & send"]
-    : ["Rental space", "Tenant", "Lease & agreement", "Preview & send"];
+  const steps = fixedUnitId || isExistingTenancy || isStandaloneHouse
+    ? ["Tenant details", "Lease & agreement", "Full document & send"]
+    : ["Rental space", "Tenant", "Lease & agreement", "Full document & send"];
+  const isAssignmentDrawer = Boolean(
+    fixedUnitId || isExistingTenancy || isStandaloneHouse,
+  );
+  const managementMode = organisationType === "PROPERTY_MANAGEMENT_COMPANY";
 
-  useEffect(() => () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-  }, [previewUrl]);
+  const saveDraftLocally = useCallback((): boolean => {
+    if (!draftLoaded || draftRestoreError || leaseWasSentRef.current) return false;
+    try {
+      window.localStorage.setItem(
+        draftStorageKey,
+        JSON.stringify({
+          version: 1,
+          savedAt: new Date().toISOString(),
+          step,
+          agreementStage,
+          values,
+          agreementValues,
+        }),
+      );
+      setDraftStatus("Draft saved on this device");
+      setDraftError("");
+      return true;
+    } catch (saveError) {
+      const message =
+        saveError instanceof Error
+          ? saveError.message
+          : "Browser storage is unavailable.";
+      setDraftStatus("Draft could not be saved");
+      setDraftError(`Draft could not be saved on this device: ${message}`);
+      return false;
+    }
+  }, [
+    agreementStage,
+    agreementValues,
+    draftLoaded,
+    draftRestoreError,
+    draftStorageKey,
+    step,
+    values,
+  ]);
+
+  useEffect(() => {
+    try {
+      const serializedDraft = window.localStorage.getItem(draftStorageKey);
+      if (serializedDraft) {
+        const parsed: unknown = JSON.parse(serializedDraft);
+        const draft = record(parsed);
+        if (
+          draft.version !== 1 ||
+          !draft.values ||
+          typeof draft.values !== "object" ||
+          Array.isArray(draft.values) ||
+          !draft.agreementValues ||
+          typeof draft.agreementValues !== "object" ||
+          Array.isArray(draft.agreementValues)
+        ) {
+          throw new Error("The saved lease draft has an unsupported format.");
+        }
+        setValues((current) =>
+          restoreStringFields(current, record(draft.values)),
+        );
+        setAgreementValues((current) =>
+          restoreStringFields(current, record(draft.agreementValues)),
+        );
+        if (
+          Number.isInteger(Number(draft.step)) &&
+          Number(draft.step) >= 0 &&
+          Number(draft.step) <= reviewStep
+        ) {
+          setStep(Number(draft.step));
+        }
+        if (
+          Number.isInteger(Number(draft.agreementStage)) &&
+          Number(draft.agreementStage) >= 0 &&
+          Number(draft.agreementStage) < leaseWizardStageLabels.length
+        ) {
+          setAgreementStage(Number(draft.agreementStage));
+        }
+        setDraftStatus("Saved draft restored from this device");
+      } else {
+        setDraftStatus("Draft autosave is ready on this device");
+      }
+    } catch (restoreError) {
+      const message =
+        restoreError instanceof Error
+          ? restoreError.message
+          : "Browser storage is unavailable.";
+      setDraftRestoreError(message);
+      setDraftStatus("Saved draft could not be restored");
+      setDraftError(`Saved draft could not be restored: ${message}`);
+    } finally {
+      setDraftLoaded(true);
+    }
+  }, [draftStorageKey, reviewStep]);
+
+  useEffect(() => {
+    if (!draftLoaded || draftRestoreError || leaseWasSentRef.current) return;
+    setDraftStatus("Saving draft…");
+    const timer = window.setTimeout(saveDraftLocally, 300);
+    return () => window.clearTimeout(timer);
+  }, [draftLoaded, draftRestoreError, saveDraftLocally]);
+
+  useEffect(() => {
+    const updateConnectionStatus = () => setIsOnline(navigator.onLine);
+    const saveDraftWhenOffline = () => {
+      setIsOnline(false);
+      saveDraftLocally();
+    };
+    updateConnectionStatus();
+    window.addEventListener("online", updateConnectionStatus);
+    window.addEventListener("offline", saveDraftWhenOffline);
+    window.addEventListener("pagehide", saveDraftLocally);
+    return () => {
+      window.removeEventListener("online", updateConnectionStatus);
+      window.removeEventListener("offline", saveDraftWhenOffline);
+      window.removeEventListener("pagehide", saveDraftLocally);
+    };
+  }, [saveDraftLocally]);
+
+  function closeAndSaveDraft() {
+    if (!draftLoaded) {
+      setDraftError("The saved draft is still loading. Please try closing again.");
+      return;
+    }
+    if (draftRestoreError) {
+      setDraftError(
+        "The existing draft could not be restored. Start a new draft before closing.",
+      );
+      return;
+    }
+    if (saveDraftLocally()) onClose();
+  }
+
+  function startNewDraft() {
+    try {
+      window.localStorage.removeItem(draftStorageKey);
+      setDraftRestoreError("");
+      setDraftError("");
+      setDraftStatus("Starting a new draft…");
+    } catch (removeError) {
+      const message =
+        removeError instanceof Error
+          ? removeError.message
+          : "Browser storage is unavailable.";
+      setDraftError(`The damaged draft could not be cleared: ${message}`);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -9572,6 +10448,7 @@ function TenantLeaseOnboardingDialog({
       .then(({ organisation }) => {
         if (cancelled) return;
         const profile = record(organisation);
+        setOrganisationType(stringValue(profile.type, ""));
         setSavedLandlordProfile({
           landlordLegalName: stringValue(profile.landlordLegalName, ""),
           landlordId: stringValue(profile.landlordId, ""),
@@ -9603,7 +10480,7 @@ function TenantLeaseOnboardingDialog({
       editedStage !== agreementStage ||
       editingCompletedRentAmount ||
       suppressAutoAdvanceStageRef.current === agreementStage ||
-      getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length
+      getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency, managementMode).length
     ) return;
     const timer = window.setTimeout(() => {
       if (suppressAutoAdvanceStageRef.current === agreementStage) return;
@@ -9612,10 +10489,11 @@ function TenantLeaseOnboardingDialog({
       if (agreementStage === leaseWizardStageLabels.length - 1) {
         const firstIncompleteStage = leaseWizardStageLabels.findIndex(
           (_, stageIndex) =>
-            getLeaseWizardStageIssues(stageIndex, values, agreementValues, currency).length > 0,
+            getLeaseWizardStageIssues(stageIndex, values, agreementValues, currency, managementMode).length > 0,
         );
         if (firstIncompleteStage === -1) {
           setStep(reviewStep);
+          void generatePreview();
         } else {
           setAgreementStage(firstIncompleteStage);
           setAutoAdvanceToast(
@@ -9634,6 +10512,7 @@ function TenantLeaseOnboardingDialog({
     currency,
     editingCompletedRentAmount,
     editedStage,
+    managementMode,
     reviewStep,
     step,
     values,
@@ -9680,13 +10559,9 @@ function TenantLeaseOnboardingDialog({
         ? { landlordTel: savedLandlordProfile.landlordTel }
         : {}),
       renewalNoticeDays: "30",
-      holdoverNoticeDays: "30",
-      lateNoticeDays: "30",
       depositReturnDays: "30",
       inspectionNoticeHours: "48",
       tenantExitNoticeDays: "30",
-      breachFixDays: "14",
-      rentFixedMonths: "12",
       increaseNoticeDays: "60",
     }));
     setProfileError(
@@ -9737,6 +10612,7 @@ function TenantLeaseOnboardingDialog({
         values,
         agreementValues,
         currency,
+        managementMode,
       );
       if (currentIssues.length) {
         setError(`${currentIssues[0]} is required or invalid. Correct it before continuing.`);
@@ -9751,7 +10627,7 @@ function TenantLeaseOnboardingDialog({
       }
       const firstIncompleteStage = leaseWizardStageLabels.findIndex(
         (_, stageIndex) =>
-          getLeaseWizardStageIssues(stageIndex, values, agreementValues, currency).length > 0,
+          getLeaseWizardStageIssues(stageIndex, values, agreementValues, currency, managementMode).length > 0,
       );
       if (firstIncompleteStage !== -1) {
         setAgreementStage(firstIncompleteStage);
@@ -9761,6 +10637,7 @@ function TenantLeaseOnboardingDialog({
         return;
       }
       setStep(reviewStep);
+      void generatePreview();
       return;
     }
     if (!fixedUnitId && !isExistingTenancy && step === 0 && !standalone && !availableUnits.some((unit) => stringValue(unit.id, "") === values.unitId)) {
@@ -9771,8 +10648,17 @@ function TenantLeaseOnboardingDialog({
       setError("This unit is no longer available for a tenancy.");
       return;
     }
-    if (step === tenantStep && (!values.legalName.trim() || !values.email.trim() || !values.moveInDate)) {
-      setError("Enter the tenant name, email and move-in date.");
+    if (
+      step === tenantStep &&
+      (
+        !values.legalName.trim() ||
+        !values.email.trim() ||
+        !values.tenantId.trim() ||
+        !values.tenantIdPlace.trim() ||
+        !values.moveInDate
+      )
+    ) {
+      setError("Enter the tenant name, email, ID or passport number, place of issue and move-in date.");
       return;
     }
     setError("");
@@ -9810,28 +10696,126 @@ function TenantLeaseOnboardingDialog({
     };
   }
 
+  function buildLeaseDocumentData(): LeaseAgreementDocumentData {
+    const agreement = serializeLeaseAgreementValues(agreementValues);
+    const utilityPayers = record(agreement.utilities);
+    const utilityLabels: Array<[string, string]> = [
+      ["Water", "water"],
+      ["Electricity", "electricity"],
+      ["Garbage collection", "garbage"],
+      ["Security", "security"],
+      ["Internet / Wi-Fi", "internet"],
+      ["Cooking gas", "cookingGas"],
+    ];
+    const utilities = utilityLabels
+      .filter(([, key]) => utilityPayers[key] === "LANDLORD" || utilityPayers[key] === "TENANT")
+      .map(([label, key]) => ({
+        label,
+        payer: String(utilityPayers[key]),
+      }));
+    const customUtilities = Array.isArray(agreement.customUtilities)
+      ? agreement.customUtilities.map((item) => {
+          const utility = record(item);
+          return {
+            label: stringValue(utility.name, "Utility"),
+            payer: stringValue(utility.payer, "TENANT"),
+          };
+        })
+      : [];
+    const currencyCode = agreementValues.currency || currency;
+    const safeAmount = (value: string) =>
+      tryAmountMinorUnits(value) === null ? "—" : formatAmount(value, currencyCode);
+    const monthlyRent = safeAmount(values.rentAmount);
+    const deposit = safeAmount(values.depositAmount);
+    const moveInRent = breakdownRentMinor === null
+      ? "—"
+      : formatAmount(breakdownRentAmount, currencyCode);
+    const total = breakdownTotal === null
+      ? "—"
+      : formatAmount(breakdownTotal, currencyCode);
+    const space = standalone
+      ? "Entire property"
+      : `Unit ${stringValue(selectedUnit?.unitNumber, "—")}`;
+    const landlordUtilityNames = [...utilities, ...customUtilities]
+      .filter((utility) => utility.payer === "LANDLORD")
+      .map((utility) => utility.label);
+    const tenantUtilityNames = [...utilities, ...customUtilities]
+      .filter((utility) => utility.payer === "TENANT")
+      .map((utility) => utility.label);
+    const dueDayValue = Number(values.dueDay);
+    const dueDayOrdinal = Number.isInteger(dueDayValue) && dueDayValue > 0
+      ? `${dueDayValue}${dueDayValue % 100 >= 11 && dueDayValue % 100 <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[dueDayValue % 10] ?? "th"}`
+      : values.dueDay || "—";
+    const paymentMethods: Record<string, string> = {
+      BANK_TRANSFER: "Bank transfer",
+      MOBILE_MONEY: "Mobile money",
+      CASH: "Cash",
+    };
+    const referenceSpace = space.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const advanceMonths = advanceMonthsCovered.replace(/\s+months?$/, "");
+    return {
+      reference: `PE-${new Date().getFullYear()}-${referenceSpace || "Rental-Space"}`,
+      generatedDate: dateLabel(new Date().toISOString()),
+      currency: currencyCode,
+      paymentFrequency: values.paymentFrequency.replaceAll("_", " "),
+      landlordName: agreementValues.landlordName || "Not provided",
+      landlordId: agreementValues.landlordId || "Not provided",
+      landlordIssuePlace: agreementValues.landlordIdPlace || "Not provided",
+      landlordPhone: agreementValues.landlordTel || "Not provided",
+      landlordEmail: agreementValues.landlordApprovalEmail || "Not provided",
+      managementCompanyMode: managementMode,
+      tenantName: values.legalName || "Not provided",
+      tenantId: agreementValues.tenantId || "Not provided",
+      tenantIssuePlace: agreementValues.tenantIdPlace || "Not provided",
+      tenantEmail: values.email || "Not provided",
+      premises: `${stringValue(property.name, "Property")} · ${space}`,
+      propertyAddress: stringValue(property.address, "Address not provided"),
+      leaseStart: dateLabel(values.startDate),
+      leaseEnd: dateLabel(values.endDate),
+      monthlyRent,
+      dueDay: dueDayOrdinal,
+      advanceEnabled: agreementValues.advancePaid === "true",
+      advanceRent: agreementValues.advancePaid === "true"
+        ? safeAmount(agreementValues.advanceAmount)
+        : "—",
+      advanceMonths,
+      securityDeposit: deposit,
+      depositReturnDays: agreementValues.depositReturnDays || "Not specified",
+      totalMoveInPayable: total,
+      paymentMethod: paymentMethods[agreementValues.paymentMethod] ?? "Not specified",
+      bankProvider: agreementValues.paymentBankName || "Not provided",
+      accountNumber: agreementValues.paymentAccount || "Not provided",
+      accountOwner: agreementValues.paymentAccountOwner || "Not provided",
+      paymentReference: agreementValues.paymentReference || "Not provided",
+      landlordUtilities: landlordUtilityNames,
+      tenantUtilities: tenantUtilityNames,
+      maxOccupants: agreementValues.maxOccupants || "Not specified",
+      petsAllowed: agreementValues.petsAllowed === "true"
+        ? "allowed"
+        : agreementValues.petsAllowed === "false"
+          ? "not allowed"
+          : "not specified",
+      sublettingAllowed: agreementValues.subletAllowed === "true"
+        ? "permitted"
+        : "not permitted",
+      inspectionNoticeHours: agreementValues.inspectionNoticeHours || "Not specified",
+      renewalNoticeDays: agreementValues.renewalNoticeDays || "Not specified",
+      renewalIncreasePercent: agreementValues.renewalIncreasePercent || "Not specified",
+      rentIncreaseNoticeDays: agreementValues.increaseNoticeDays || "Not specified",
+      earlyExitNoticeDays: agreementValues.tenantExitNoticeDays || "Not specified",
+      earlyExitPenaltyPercent: agreementValues.earlyExitPenalty || "Not specified",
+      inspectionAndConditions: agreementValues.specialConditions.trim(),
+      includeWitness: agreementValues.witnessRequired === "true",
+    };
+  }
+
   async function generatePreview() {
     setPreviewing(true);
     setError("");
     try {
-      const request = () => fetch(
-        `${apiBaseUrl}/organisations/${organisationId}/landlord/tenant-lease-onboardings/preview`,
-        {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildLeasePayload()),
-        },
-      );
-      let response = await request();
-      if (response.status === 401 && await refreshSession()) response = await request();
-      if (!response.ok) {
-        const body = await response.json().catch(() => undefined) as ApiError | undefined;
-        const message = Array.isArray(body?.message) ? body.message.join(". ") : body?.message;
-        throw new Error(message || `Preview request failed (${response.status})`);
-      }
       invalidatePreview();
-      setPreviewUrl(URL.createObjectURL(await response.blob()));
+      const document = buildLeaseDocumentData();
+      setPreviewDocument(document);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "The agreement preview could not be generated.");
     } finally {
@@ -9841,10 +10825,15 @@ function TenantLeaseOnboardingDialog({
 
   async function sendLease(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!previewUrl || !previewReady) {
+    if (!previewDocument || !previewReady) {
       setError("Wait for the agreement preview to finish rendering before sending it.");
       return;
     }
+    if (!draftLoaded || draftRestoreError) {
+      setError("The lease draft could not be secured on this device. Resolve the draft warning before sending.");
+      return;
+    }
+    const draftSaved = saveDraftLocally();
     setError("");
     setSaving(true);
     try {
@@ -9855,9 +10844,29 @@ function TenantLeaseOnboardingDialog({
           body: JSON.stringify(buildLeasePayload()),
         },
       );
+      leaseWasSentRef.current = true;
+      try {
+        window.localStorage.removeItem(draftStorageKey);
+      } catch (removeError) {
+        const message =
+          removeError instanceof Error
+            ? removeError.message
+            : "Browser storage is unavailable.";
+        setDraftError(`Lease sent, but its local draft could not be cleared: ${message}`);
+      }
       onComplete(result.emailSent === true);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "The lease could not be sent.");
+      const message =
+        requestError instanceof Error
+          ? requestError.message
+          : "The lease could not be sent.";
+      setError(
+        `${message} ${
+          draftSaved
+            ? "Your lease is saved as a draft on this device."
+            : "Your lease could not be saved locally."
+        }`,
+      );
     } finally {
       setSaving(false);
     }
@@ -9866,22 +10875,77 @@ function TenantLeaseOnboardingDialog({
   const hasSavedLandlordProfile = Boolean(
     savedLandlordProfile && Object.values(savedLandlordProfile).some(Boolean),
   );
+  const breakdownRentAmount =
+    agreementValues.advancePaid === "true"
+      ? agreementValues.advanceAmount
+      : values.rentAmount;
+  const monthlyRentMinor = tryAmountMinorUnits(values.rentAmount);
+  const breakdownRentMinor = tryAmountMinorUnits(breakdownRentAmount);
+  const breakdownDepositMinor = tryAmountMinorUnits(values.depositAmount);
+  const breakdownTotal =
+    breakdownRentMinor !== null && breakdownDepositMinor !== null
+      ? minorUnitsInput(
+          breakdownRentMinor + breakdownDepositMinor,
+          agreementValues.currency || currency,
+        )
+      : null;
+  const activeLeaseDuration = [6, 12, 24].find(
+    (months) => dateAfterMonths(values.startDate, months) === values.endDate,
+  );
+  const advanceRentMinor = tryAmountMinorUnits(agreementValues.advanceAmount);
+  const advanceMonthsCovered =
+    agreementValues.advancePaid !== "true" ||
+    monthlyRentMinor === null ||
+    monthlyRentMinor <= BigInt(0) ||
+    advanceRentMinor === null
+      ? "—"
+      : (() => {
+          const hundredths = (advanceRentMinor * BigInt(100)) / monthlyRentMinor;
+          const whole = hundredths / BigInt(100);
+          const fraction = String(hundredths % BigInt(100))
+            .padStart(2, "0")
+            .replace(/0+$/, "");
+          return `${whole}${fraction ? `.${fraction}` : ""} month${hundredths === BigInt(100) ? "" : "s"}`;
+        })();
+  const paymentReferenceSlug = agreementValues.paymentReference
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-|-$/g, "") || "Rental-Space";
+  const tenantFirstName = values.legalName
+    .trim()
+    .split(/\s+/)[0]
+    ?.replace(/[^a-zA-Z0-9-]/g, "") || "Tenant";
+  const pdfFileName = `PropEase-Lease-${paymentReferenceSlug}-${tenantFirstName}.pdf`;
+
+  function setAdvanceRentMonths(months: number) {
+    const rentMinor = tryAmountMinorUnits(values.rentAmount);
+    if (rentMinor === null || rentMinor <= BigInt(0)) {
+      setError("Enter a valid monthly rent before setting advance rent.");
+      return;
+    }
+    setError("");
+    updateAgreement("advancePaid", "true");
+    updateAgreement(
+      "advanceAmount",
+      minorUnitsInput(rentMinor * BigInt(months), agreementValues.currency || currency),
+    );
+  }
 
   return (
     <div
-      className={`property-workspace-page${fixedUnitId || isExistingTenancy ? " lease-wizard-drawer-backdrop" : ""}`}
+      className={`property-workspace-page${isAssignmentDrawer ? " lease-wizard-drawer-backdrop" : ""}`}
       onMouseDown={(event) => {
         if (
-          (fixedUnitId || isExistingTenancy) &&
+          isAssignmentDrawer &&
           event.target === event.currentTarget &&
           !saving
         ) {
-          onClose();
+          closeAndSaveDraft();
         }
       }}
     >
       <nav className="property-workspace-breadcrumb" aria-label="Breadcrumb">
-        <button type="button" onClick={onClose}>
+        <button type="button" onClick={closeAndSaveDraft}>
           <ChevronLeft size={16} aria-hidden="true" />
           Properties
         </button>
@@ -9896,13 +10960,23 @@ function TenantLeaseOnboardingDialog({
         <span aria-hidden="true">/</span>
         <span>Tenant and lease setup</span>
       </nav>
-      <section className={`landlord-form-modal property-workspace-panel property-onboarding-dialog lease-guided-wizard${fixedUnitId || isExistingTenancy ? " property-setup-drawer property-create-drawer tenant-lease-assignment-drawer" : ""}`} role="dialog" aria-modal="true" aria-labelledby="tenant-lease-onboarding-title">
+      <section className={`landlord-form-modal property-workspace-panel property-onboarding-dialog lease-guided-wizard${isAssignmentDrawer ? " tenant-lease-assignment-drawer" : ""}${step === reviewStep ? " is-preview" : ""}`} role="dialog" aria-modal="true" aria-labelledby="tenant-lease-onboarding-title">
         <header className="landlord-form-modal-header lease-wizard-modal-header">
           <span className="landlord-form-modal-icon" aria-hidden="true"><Users size={20} /></span>
-          <div>
-            <span className="dashboard-date">{fixedUnitId || isExistingTenancy ? "LEASE SETUP" : "TENANT & LEASE SETUP"}</span>
-            <h2 id="tenant-lease-onboarding-title">{isExistingTenancy ? "Create a lease for this tenancy" : fixedUnitId ? "Offer a lease to a tenant" : "Add tenant and create lease"}</h2>
-            <p>{stringValue(property.name, "Property")}{selectedUnit ? ` · Unit ${stringValue(selectedUnit.unitNumber)}` : ""} · Send a lease for review; no payment is recorded.</p>
+          <div className="lease-wizard-header-copy">
+            <div className="lease-wizard-header-meta">
+              <span className="dashboard-date">{isAssignmentDrawer ? "LEASE SETUP" : "TENANT & LEASE SETUP"}</span>
+              {isAssignmentDrawer && (
+                <span className="lease-wizard-mode-switch" aria-label="Lease setup mode">
+                  <span className={!managementMode ? "is-active" : ""}>Landlord Mode</span>
+                  <span className={managementMode ? "is-active" : ""}>Management Co. Mode</span>
+                </span>
+              )}
+            </div>
+            <h2 id="tenant-lease-onboarding-title">{isExistingTenancy ? "Create a lease for this tenancy" : isAssignmentDrawer ? "Offer a lease to a tenant" : "Add tenant and create lease"}</h2>
+            {!isAssignmentDrawer && (
+              <p>{stringValue(property.name, "Property")}{selectedUnit ? ` · Unit ${stringValue(selectedUnit.unitNumber)}` : ""} · Send a lease for review; no payment is recorded.</p>
+            )}
           </div>
           {step === agreementStep && (
             <button
@@ -9915,9 +10989,9 @@ function TenantLeaseOnboardingDialog({
               Auto-Fill Standard Kigali Terms
             </button>
           )}
-          <button type="button" className="landlord-form-modal-close" aria-label="Close tenant and lease setup" onClick={onClose} disabled={saving}><X size={19} /></button>
+          <button type="button" className="landlord-form-modal-close" aria-label="Save draft and close tenant and lease setup" onClick={closeAndSaveDraft} disabled={saving}><X size={19} /></button>
         </header>
-        <nav className={`property-onboarding-steps${fixedUnitId || isExistingTenancy ? " is-compact" : ""}`} aria-label="Registration steps">
+        <nav className={`property-onboarding-steps${isAssignmentDrawer ? " is-compact" : ""}`} aria-label="Registration steps">
           {steps.map((label, index) => (
             <button type="button" key={label} className={index === step ? "is-current" : index < step ? "is-complete" : ""} onClick={() => {
               if (index < step) {
@@ -9931,9 +11005,30 @@ function TenantLeaseOnboardingDialog({
             </button>
           ))}
         </nav>
-        <form ref={formRef} className={`property-onboarding-form${fixedUnitId || isExistingTenancy ? " tenant-lease-assignment-form" : ""}`} onSubmit={sendLease}>
+        <form ref={formRef} className={`property-onboarding-form${isAssignmentDrawer ? " tenant-lease-assignment-form" : ""}`} onSubmit={sendLease}>
+          {(step === agreementStep || step === reviewStep) && (
+            <div className="lease-wizard-pinned-tenant">
+              <span className="lease-wizard-tenant-icon"><UserRound size={17} aria-hidden="true" /></span>
+              <div>
+                <small>TENANT</small>
+                <strong>{values.legalName || "Tenant details pending"}</strong>
+                <span>{values.email || values.phone || "Contact details not added"}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStep(tenantStep);
+                  setError("");
+                  setEditedStage(null);
+                  setAutoAdvanceToast("");
+                }}
+              >
+                Edit tenant
+              </button>
+            </div>
+          )}
           <div className="property-onboarding-content">
-            {!fixedUnitId && !isExistingTenancy && step === 0 && (
+            {!fixedUnitId && !isExistingTenancy && !isStandaloneHouse && step === 0 && (
               <>
                 <h3>Choose a rental space</h3>
                 {standalone ? (
@@ -9978,6 +11073,8 @@ function TenantLeaseOnboardingDialog({
                   <label className="landlord-field"><span>Full name <i aria-hidden="true">*</i></span><input required value={values.legalName} onChange={(event) => update("legalName", event.target.value)} /></label>
                   <label className="landlord-field"><span>Email <i aria-hidden="true">*</i></span><input required type="email" value={values.email} onChange={(event) => update("email", event.target.value)} /></label>
                   <label className="landlord-field"><span>Phone <i aria-hidden="true">*</i></span><input required value={values.phone} onChange={(event) => update("phone", event.target.value)} /></label>
+                  <label className="landlord-field"><span>ID or passport number <i aria-hidden="true">*</i></span><input required minLength={2} maxLength={180} value={values.tenantId} onChange={(event) => update("tenantId", event.target.value)} /></label>
+                  <label className="landlord-field"><span>Place of issue <i aria-hidden="true">*</i></span><input required minLength={2} maxLength={120} placeholder="e.g. Kigali, Rwanda" value={values.tenantIdPlace} onChange={(event) => update("tenantIdPlace", event.target.value)} /></label>
                   <label className="landlord-field"><span>Move-in date <i aria-hidden="true">*</i></span><input required type="date" readOnly={isExistingTenancy} value={values.moveInDate} onChange={(event) => update("moveInDate", event.target.value)} /></label>
                   <label className="landlord-field"><span>Emergency contact</span><input value={values.emergencyContactName} onChange={(event) => update("emergencyContactName", event.target.value)} /></label>
                   <label className="landlord-field"><span>Emergency contact phone</span><input value={values.emergencyContactPhone} onChange={(event) => update("emergencyContactPhone", event.target.value)} /></label>
@@ -9987,11 +11084,6 @@ function TenantLeaseOnboardingDialog({
             {step === agreementStep && (
               <div className="lease-guided-layout">
                 <div className="lease-guided-main">
-                  <div className="lease-wizard-tenant-card">
-                    <span className="lease-wizard-tenant-icon"><UserRound size={17} aria-hidden="true" /></span>
-                    <div><small>TENANT</small><strong>{values.legalName || "Tenant details pending"}</strong><span>{values.email || values.phone || "Add tenant contact details to continue."}</span></div>
-                  </div>
-                  <p className="lease-agreement-intro">Complete the agreement fields before generating the tenant's review copy. A lawyer or notary should review the final document where required by local law.</p>
                   <div className="lease-wizard-stepper">
                     <div className="lease-wizard-stepper-pills" role="tablist" aria-label="Lease agreement sections">
                       {leaseWizardStageLabels.map((label, index) => (
@@ -10032,122 +11124,239 @@ function TenantLeaseOnboardingDialog({
                     aria-labelledby={`lease-wizard-tab-${agreementStage}`}
                     onFocusCapture={() => {
                       if (suppressAutoAdvanceStageRef.current === agreementStage) return;
-                      if (!getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length) {
+                      if (!getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency, managementMode).length) {
                         suppressAutoAdvanceStageRef.current = agreementStage;
                         setEditedStage(null);
                       }
                     }}
                   >
                     <div className="lease-guided-stage-heading">
-                      <span>SECTION {agreementStage + 1} OF 4</span>
-                      <h3>{leaseWizardStageLabels[agreementStage]}</h3>
+                      <div>
+                        <span>SECTION {agreementStage + 1} OF 4</span>
+                        <h3>{leaseWizardStageLabels[agreementStage]}</h3>
+                      </div>
+                      {agreementStage === 0 && (
+                        <button
+                          type="button"
+                          className="lease-wizard-section-profile-button"
+                          onClick={applySavedLandlordProfile}
+                          disabled={profileLoading || !hasSavedLandlordProfile}
+                        >
+                          <UserRound size={14} aria-hidden="true" />
+                          Fill Saved Landlord Profile
+                        </button>
+                      )}
                     </div>
                     {agreementStage === 0 && (
-                      <div className="property-onboarding-fields">
-                        <label className="landlord-field">
-                          <span>Lease start <i aria-hidden="true">*</i></span>
-                          <input required type="date" value={values.startDate} onChange={(event) => update("startDate", event.target.value)} />
-                        </label>
-                        <label className="landlord-field">
-                          <span>Lease end <i aria-hidden="true">*</i></span>
-                          <input required type="date" value={values.endDate} onChange={(event) => update("endDate", event.target.value)} />
-                        </label>
-                        <div className="lease-duration-chips" aria-label="Quick lease duration">
-                          {[["6 Mos", 6], ["1 Year", 12], ["2 Years", 24]].map(([label, months]) => (
-                            <button type="button" key={label} onClick={() => setLeaseDuration(Number(months))}>
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-                        <label className="landlord-field">
-                          <span>Monthly rent ({currency}) <i aria-hidden="true">*</i></span>
-                          <input
-                            required
-                            min="0"
-                            step={currency === "RWF" ? "1" : "0.01"}
-                            type="number"
-                            value={values.rentAmount}
-                            onFocus={() => {
-                              const stageIsComplete =
-                                !getLeaseWizardStageIssues(agreementStage, values, agreementValues, currency).length;
-                              setEditingCompletedRentAmount(stageIsComplete);
-                              if (stageIsComplete) {
-                                suppressAutoAdvanceStageRef.current = agreementStage;
-                                setEditedStage(null);
-                              }
-                            }}
-                            onBlur={() => setEditingCompletedRentAmount(false)}
-                            onChange={(event) => update("rentAmount", event.target.value)}
-                          />
-                        </label>
-                        <label className="landlord-field">
-                          <span>Security deposit ({currency}) <i aria-hidden="true">*</i></span>
-                          <div className="lease-deposit-shortcut">
-                            <input required min="0" step={currency === "RWF" ? "1" : "0.01"} type="number" value={values.depositAmount} onChange={(event) => update("depositAmount", event.target.value)} />
-                            <button type="button" onClick={() => update("depositAmount", values.rentAmount)}>Set 1 month</button>
-                          </div>
-                        </label>
-                        <label className="landlord-field">
-                          <span>Monthly rent due day (from activation date)</span>
-                          <input value={values.dueDay} readOnly />
-                        </label>
-                        <label className="landlord-field">
-                          <span>Payment frequency <i aria-hidden="true">*</i></span>
-                          <select required value={values.paymentFrequency} onChange={(event) => update("paymentFrequency", event.target.value)}><option value="MONTHLY">Monthly</option></select>
-                        </label>
-                      </div>
+                      <>
+                        {profileError && <p className="lease-profile-message" role="status">{profileError}</p>}
+                        <LeaseAgreementFields
+                          values={agreementValues}
+                          onChange={updateAgreement}
+                          stage={0}
+                          managementMode={managementMode}
+                        />
+                      </>
                     )}
                     {agreementStage === 1 && (
-                      <>
-                        <div className="lease-wizard-section-toolbar">
-                          <p>Use your saved organisation landlord profile to prefill the agreement identity fields.</p>
-                          <button
-                            type="button"
-                            onClick={applySavedLandlordProfile}
-                            disabled={profileLoading || !hasSavedLandlordProfile}
-                          >
-                            <UserRound size={14} aria-hidden="true" />
-                            Fill Saved Landlord Profile
-                          </button>
-                        </div>
-                        {profileError && <p className="lease-profile-message" role="status">{profileError}</p>}
-                        {!profileLoading && !hasSavedLandlordProfile && !profileError && (
-                          <p className="lease-profile-message" role="status">No landlord profile is saved yet. Add one under Organisation settings.</p>
-                        )}
-                        <LeaseAgreementFields values={agreementValues} onChange={updateAgreement} stage={1} />
-                      </>
+                      <div className="lease-section2-cards">
+                        <section className="lease-section2-card lease-period-card">
+                          <div className="lease-section2-card-heading">
+                            <CalendarDays size={18} aria-hidden="true" />
+                            <h4>Lease period</h4>
+                          </div>
+                          <div className="lease-period-fields">
+                            <label className="landlord-field">
+                              <span>Lease start <i aria-hidden="true">*</i></span>
+                              <input required type="date" value={values.startDate} onChange={(event) => update("startDate", event.target.value)} />
+                            </label>
+                            <label className="landlord-field">
+                              <span>Lease end <i aria-hidden="true">*</i></span>
+                              <input required type="date" value={values.endDate} onChange={(event) => update("endDate", event.target.value)} />
+                            </label>
+                          </div>
+                          <div className="lease-duration-chips" aria-label="Quick lease duration">
+                            {[["6 Months", 6], ["1 Year", 12], ["2 Years", 24]].map(([label, months]) => (
+                              <button
+                                type="button"
+                                key={label}
+                                className={activeLeaseDuration === Number(months) ? "is-active" : ""}
+                                aria-pressed={activeLeaseDuration === Number(months)}
+                                onClick={() => setLeaseDuration(Number(months))}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </section>
+
+                        <section className="lease-section2-card lease-rent-schedule-card">
+                          <div className="lease-section2-card-heading lease-rent-heading">
+                            <div>
+                              <Banknote size={18} aria-hidden="true" />
+                              <h4>Rent schedule &amp; banking details</h4>
+                            </div>
+                            <label className="landlord-field lease-currency-field">
+                              <span>Currency <i aria-hidden="true">*</i></span>
+                              <select required value={agreementValues.currency} onChange={(event) => updateAgreement("currency", event.target.value)}>
+                                <option value="RWF">RWF — Rwandan Franc</option>
+                                <option value="USD">USD — US Dollar</option>
+                                <option value="KES">KES — Kenyan Shilling</option>
+                                <option value="UGX">UGX — Ugandan Shilling</option>
+                                <option value="EUR">EUR — Euro</option>
+                              </select>
+                            </label>
+                          </div>
+                          <div className="lease-rent-fields">
+                            <label className="landlord-field">
+                              <span>Monthly rent <i aria-hidden="true">*</i></span>
+                              <input required min="0" step={agreementValues.currency === "RWF" ? "1" : "0.01"} type="number" value={values.rentAmount} onChange={(event) => update("rentAmount", event.target.value)} />
+                            </label>
+                            <label className="landlord-field">
+                              <span>Payment frequency <i aria-hidden="true">*</i></span>
+                              <select required value={values.paymentFrequency} onChange={(event) => update("paymentFrequency", event.target.value)}>
+                                <option value="MONTHLY">Monthly</option>
+                                <option value="QUARTERLY">Quarterly</option>
+                                <option value="SEMI_ANNUALLY">Semi-annually</option>
+                                <option value="ANNUALLY">Annually</option>
+                              </select>
+                            </label>
+                            <label className="landlord-field">
+                              <span>Rent due day</span>
+                              <input value={values.dueDay} readOnly />
+                            </label>
+                          </div>
+
+                          <div className="lease-advance-rent">
+                            <label className="lease-advance-toggle">
+                              <input
+                                type="checkbox"
+                                checked={agreementValues.advancePaid === "true"}
+                                onChange={(event) => {
+                                  updateAgreement("advancePaid", String(event.target.checked));
+                                  if (event.target.checked && !agreementValues.advanceAmount) {
+                                    setAdvanceRentMonths(1);
+                                  }
+                                }}
+                              />
+                              <span>Tenant paying advance rent?</span>
+                            </label>
+                            {agreementValues.advancePaid === "true" && (
+                              <>
+                                <div className="lease-advance-presets" aria-label="Advance rent presets">
+                                  {[1, 2, 3, 6].map((months) => (
+                                    <button
+                                      type="button"
+                                      key={months}
+                                      className={advanceRentMinor !== null && monthlyRentMinor !== null && advanceRentMinor === monthlyRentMinor * BigInt(months) ? "is-active" : ""}
+                                      aria-pressed={advanceRentMinor !== null && monthlyRentMinor !== null && advanceRentMinor === monthlyRentMinor * BigInt(months)}
+                                      onClick={() => setAdvanceRentMonths(months)}
+                                    >
+                                      {months} {months === 1 ? "month" : "months"}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="lease-advance-summary">
+                                  <label className="landlord-field">
+                                    <span>Advance rent amount ({agreementValues.currency}) <i aria-hidden="true">*</i></span>
+                                    <input required min="0.01" step={agreementValues.currency === "RWF" ? "1" : "0.01"} type="number" value={agreementValues.advanceAmount} onChange={(event) => updateAgreement("advanceAmount", event.target.value)} />
+                                  </label>
+                                  <label className="landlord-field">
+                                    <span>Months covered</span>
+                                    <input value={advanceMonthsCovered} readOnly />
+                                  </label>
+                                </div>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="lease-banking-heading">
+                            <Landmark size={16} aria-hidden="true" />
+                            <h5>Banking &amp; transfer details</h5>
+                          </div>
+                          <div className="lease-banking-fields">
+                            <label className="landlord-field">
+                              <span>Payment method / Bank name <i aria-hidden="true">*</i></span>
+                              <input required value={agreementValues.paymentBankName} placeholder="e.g. Bank of Kigali" onChange={(event) => updateAgreement("paymentBankName", event.target.value)} />
+                            </label>
+                            <label className="landlord-field">
+                              <span>Account number / MoMo <i aria-hidden="true">*</i></span>
+                              <input required value={agreementValues.paymentAccount} placeholder="Bank or mobile money account" onChange={(event) => updateAgreement("paymentAccount", event.target.value)} />
+                            </label>
+                            <label className="landlord-field">
+                              <span>Account owner <i aria-hidden="true">*</i></span>
+                              <input required value={agreementValues.paymentAccountOwner} placeholder="Name on the account" onChange={(event) => updateAgreement("paymentAccountOwner", event.target.value)} />
+                            </label>
+                            <label className="landlord-field">
+                              <span>Payment reference <i aria-hidden="true">*</i></span>
+                              <input required value={agreementValues.paymentReference} placeholder="Unit or house name" onChange={(event) => updateAgreement("paymentReference", event.target.value)} />
+                            </label>
+                          </div>
+                        </section>
+
+                        <section className="lease-section2-card lease-security-deposit-card">
+                          <div className="lease-section2-card-heading">
+                            <ShieldCheck size={18} aria-hidden="true" />
+                            <h4>Security deposit</h4>
+                          </div>
+                          <div className="lease-deposit-fields">
+                            <label className="landlord-field">
+                              <span>Deposit amount ({agreementValues.currency}) <i aria-hidden="true">*</i></span>
+                              <div className="lease-deposit-shortcut">
+                                <input required min="0" step={agreementValues.currency === "RWF" ? "1" : "0.01"} type="number" value={values.depositAmount} onChange={(event) => update("depositAmount", event.target.value)} />
+                                <button type="button" onClick={() => update("depositAmount", values.rentAmount)}>1 month</button>
+                              </div>
+                            </label>
+                            <label className="landlord-field">
+                              <span>Return deadline (days) <i aria-hidden="true">*</i></span>
+                              <input required min="1" max="365" type="number" value={agreementValues.depositReturnDays} onChange={(event) => updateAgreement("depositReturnDays", event.target.value)} />
+                            </label>
+                          </div>
+                          <div className="lease-payment-breakdown" aria-label="Payment breakdown">
+                            <div>
+                              <span>{agreementValues.advancePaid === "true" ? `Advance rent (${advanceMonthsCovered})` : "Monthly rent"}</span>
+                              <strong>{breakdownRentMinor === null ? "—" : formatAmount(breakdownRentAmount, agreementValues.currency || currency)}</strong>
+                            </div>
+                            <div><span>Security deposit</span><strong>{breakdownDepositMinor === null ? "—" : formatAmount(values.depositAmount, agreementValues.currency || currency)}</strong></div>
+                            <div className="is-total">
+                              <span>Total due</span>
+                              <strong>{breakdownTotal === null ? "—" : formatAmount(breakdownTotal, agreementValues.currency || currency)}</strong>
+                            </div>
+                          </div>
+                        </section>
+                      </div>
                     )}
                     {agreementStage === 2 && (
                       <LeaseAgreementFields values={agreementValues} onChange={updateAgreement} stage={2} />
                     )}
                     {agreementStage === 3 && (
-                      <>
-                        <label className="landlord-field lease-special-conditions">
-                          <span>Special conditions (optional)</span>
-                          <textarea rows={4} maxLength={4000} value={values.terms} onChange={(event) => update("terms", event.target.value)} />
-                        </label>
-                        <div className="lease-clause-chips" aria-label="Add standard clauses">
+                      <LeaseAgreementFields
+                        values={agreementValues}
+                        onChange={updateAgreement}
+                        stage={3}
+                        beforeContent={
+                          <div className="lease-clause-chips" aria-label="Add standard clauses">
                           {[
-                            ["Maintenance Clause", "The Tenant shall promptly notify the Landlord of maintenance issues. The Landlord is responsible for major repairs not caused by the Tenant."],
-                            ["No Alterations", "The Tenant must obtain the Landlord's written consent before making alterations to the property."],
-                            ["Key Handover", "At the end of the tenancy, the Tenant must return all keys and access devices issued for the property."],
+                            ["Clean Move-In Condition", "Clean move-in condition: The property must be handed over clean and in the recorded move-in condition."],
+                            ["Tenant-Caused Damage Clause", "Tenant-caused damage: The Tenant is responsible for damage beyond normal wear and tear."],
+                            ["Key Handover", "Key handover: All keys and access devices must be returned at the end of the tenancy."],
                           ].map(([label, clause]) => {
-                            const alreadyAdded = values.terms.includes(clause);
+                            const alreadyAdded = agreementValues.specialConditions.includes(clause);
                             return (
                               <button
                                 type="button"
                                 key={label}
                                 disabled={alreadyAdded}
-                                onClick={() => update("terms", `${values.terms.trim()}${values.terms.trim() ? "\n\n" : ""}${clause}`)}
+                                onClick={() => updateAgreement("specialConditions", `${agreementValues.specialConditions.trim()}${agreementValues.specialConditions.trim() ? "\n\n" : ""}${clause}`)}
                               >
                                 {alreadyAdded ? <Check size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
                                 {alreadyAdded ? `${label} added` : `+ ${label}`}
                               </button>
                             );
                           })}
-                        </div>
-                        <LeaseAgreementFields values={agreementValues} onChange={updateAgreement} stage={3} />
-                      </>
+                          </div>
+                        }
+                      />
                     )}
                     {autoAdvanceToast && <p className="lease-wizard-toast" role="status"><Check size={14} aria-hidden="true" />{autoAdvanceToast}</p>}
                   </section>
@@ -10155,41 +11364,62 @@ function TenantLeaseOnboardingDialog({
               </div>
             )}
             {step === reviewStep && (
-              <div className="property-onboarding-review">
-                <h3>Review before sending</h3>
-                {[
-                  ["Rental space", standalone ? "Entire property" : `Unit ${stringValue(selectedUnit?.unitNumber, "—")}`, 0],
-                  ["Tenant", `${values.legalName} · ${values.email}`, tenantStep],
-                  ["Lease", `${dateLabel(values.startDate)} – ${dateLabel(values.endDate)} · ${values.paymentFrequency.toLowerCase()}`, agreementStep, 0],
-                  ["Rent & deposit", `${formatAmount(values.rentAmount, currency)} rent · ${formatAmount(values.depositAmount, currency)} deposit · Due day ${values.dueDay}`, agreementStep, 0],
-                  ["Agreement", `${agreementValues.landlordName} · ${agreementValues.currency} · ${agreementValues.paymentMethod.replace("_", " ").toLowerCase()}`, agreementStep, 1],
-                ].map(([label, detail, editStep, editSection]) => (
-                  <div key={String(label)}>
-                    <span><strong>{String(label)}</strong><small>{String(detail)}</small></span>
-                    <button type="button" onClick={() => {
-                      if (Number(editStep) === agreementStep && editSection !== undefined) {
-                        setAgreementStage(Number(editSection));
-                      }
-                      setEditedStage(null);
-                      setStep(Number(editStep));
-                    }}>Edit</button>
-                  </div>
-                ))}
-                <p>The tenant receives the agreement only after you review the generated preview and choose to send it. A deposit marked as paid is added to the deposit ledger; sending does not activate the lease or record rent payments.</p>
-                {previewUrl ? (
-                  <div className="lease-agreement-preview">
-                    <h4>Generated agreement preview</h4>
-                    <LeaseAgreementPdfPreview src={previewUrl} onReady={setPreviewReady} />
-                  </div>
+              <div className="property-onboarding-review lease-document-review">
+                {previewDocument ? (
+                    <LeaseAgreementDocumentReader
+                      document={previewDocument}
+                      fileName={pdfFileName}
+                      onReady={setPreviewReady}
+                      onEdit={() => {
+                        setAgreementStage(0);
+                        setStep(agreementStep);
+                      }}
+                    />
                 ) : (
-                  <p className="lease-agreement-preview-notice">Generate a PDF preview to enable sending this agreement.</p>
+                  <div className="lease-agreement-empty-state" role="status" aria-live="polite">
+                    <span className="lease-agreement-empty-state-icon" aria-hidden="true">
+                      {previewing
+                        ? <LoaderCircle className="landlord-spinner" size={22} />
+                        : <FileText size={22} />}
+                    </span>
+                    <strong>
+                      {previewing ? "Generating lease preview…" : "Preview your lease agreement"}
+                    </strong>
+                    <p>
+                      {previewing
+                        ? "Preparing the full document for review."
+                        : "Generate a preview to review the complete lease before sending it to the tenant."}
+                    </p>
+                  </div>
                 )}
               </div>
             )}
           </div>
           {error && <p className="property-onboarding-error" role="alert">{error}</p>}
+          {draftError && <p className="property-onboarding-error lease-wizard-draft-error" role="alert">{draftError}</p>}
           {autoAdvanceToast && step !== agreementStep && <p className="lease-wizard-toast lease-wizard-toast-global" role="status"><Check size={14} aria-hidden="true" />{autoAdvanceToast}</p>}
           <footer className="landlord-form-actions">
+            <span className="lease-wizard-footer-status">
+              <span>
+                {step === agreementStep
+                  ? `Editing Section ${agreementStage + 1} of 4 · ${leaseWizardStageLabels[agreementStage]}`
+                  : step === reviewStep
+                    ? "Reviewing full written lease agreement"
+                    : `Step ${step + 1} of ${steps.length} · ${steps[step] ?? "Lease setup"}`}
+              </span>
+              <span
+                className={`lease-wizard-draft-status${!isOnline ? " is-offline" : ""}${draftError ? " has-error" : ""}`}
+                role="status"
+                aria-live="polite"
+              >
+                {draftError || (!isOnline ? `Offline · ${draftStatus.toLowerCase()}` : draftStatus)}
+              </span>
+              {draftRestoreError && (
+                <button className="lease-wizard-start-draft" type="button" onClick={startNewDraft}>
+                  Start a new draft
+                </button>
+              )}
+            </span>
             <button
               className="dashboard-secondary-button"
               type="button"
@@ -10206,27 +11436,33 @@ function TenantLeaseOnboardingDialog({
                   setError("");
                   return;
                 }
-                onClose();
+                closeAndSaveDraft();
               }}
               disabled={saving}
             >
-              {step === agreementStep && agreementStage > 0 ? "Previous" : step ? "Back" : "Cancel"}
+              {step === agreementStep && agreementStage > 0
+                ? "Previous"
+                : step
+                  ? "Back"
+                  : "Save draft & close"}
             </button>
             {step < reviewStep ? (
               <button className="dashboard-primary-button" type="button" onClick={continueToNextStep}>
                 {step === agreementStep
-                  ? agreementStage === leaseWizardStageLabels.length - 1 ? "Continue to review" : "Next section"
+                  ? agreementStage === leaseWizardStageLabels.length - 1 ? "Open lease PDF" : "Next section"
                   : "Continue"}
               </button>
             ) : (
               <>
                 <button className="dashboard-secondary-button" type="button" onClick={() => void generatePreview()} disabled={saving || previewing}>
                   {previewing ? <LoaderCircle className="landlord-spinner" size={15} /> : <FileText size={15} />}
-                  {previewing ? "Generating preview…" : previewUrl ? "Regenerate preview" : "Generate preview"}
+                  {previewing ? "Generating preview…" : previewDocument ? "Regenerate preview" : "Generate preview"}
                 </button>
-                <button className="dashboard-primary-button" type="submit" disabled={saving || previewing || !previewUrl || !previewReady}>
+                <button className="dashboard-primary-button" type="submit" disabled={saving || previewing || !previewDocument || !previewReady}>
                   {saving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Send size={15} />}
-                  {saving ? "Sending lease…" : "Send lease for review"}
+                  {saving
+                    ? "Sending lease…"
+                    : "Send lease for tenant review"}
                 </button>
               </>
             )}
@@ -10410,22 +11646,14 @@ function PropertySetupDrawer({
       setError("Enter a property name, type and location.");
       return;
     }
-    if (step === 1) {
-      if (visibleUnitRows.some((unit) => !unit.unitNumber.trim() || !unit.rentAmount || !unit.depositAmount)) {
-        setError("Give each rental space a name, monthly rent and security deposit.");
-        return;
-      }
-      if (visibleUnitRows.some((unit) => Number(unit.rentAmount) <= 0 || Number(unit.depositAmount) < 0)) {
-        setError("Rent must be greater than zero and the security deposit cannot be negative.");
-        return;
-      }
-      if (isSingleUnitProperty && visibleUnitRows.some((unit) =>
+    if (step === 0 && isSingleUnitProperty) {
+      if (visibleUnitRows.some((unit) =>
         !unit.bedrooms.trim() || !unit.bathrooms.trim() || !unit.sizeSqm.trim(),
       )) {
         setError("Enter the number of bedrooms, bathrooms, and the house size.");
         return;
       }
-      if (isSingleUnitProperty && visibleUnitRows.some((unit) =>
+      if (visibleUnitRows.some((unit) =>
         !/^\d+$/.test(unit.bedrooms) ||
         Number(unit.bedrooms) > 100 ||
         !/^\d+$/.test(unit.bathrooms) ||
@@ -10434,6 +11662,16 @@ function PropertySetupDrawer({
         Number(unit.sizeSqm) <= 0,
       )) {
         setError("Bedrooms and bathrooms must be whole numbers from 0 to 100, and size must be a positive number with up to two decimals.");
+        return;
+      }
+    }
+    if (step === 1) {
+      if (visibleUnitRows.some((unit) => !unit.unitNumber.trim() || !unit.rentAmount || !unit.depositAmount)) {
+        setError("Give each rental space a name, monthly rent and security deposit.");
+        return;
+      }
+      if (visibleUnitRows.some((unit) => Number(unit.rentAmount) <= 0 || Number(unit.depositAmount) < 0)) {
+        setError("Rent must be greater than zero and the security deposit cannot be negative.");
         return;
       }
       if (
@@ -10450,6 +11688,10 @@ function PropertySetupDrawer({
 
   async function createProperty(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (step < 2) {
+      continueToNextStep();
+      return;
+    }
     setError("");
     setSaving(true);
     try {
@@ -10463,6 +11705,19 @@ function PropertySetupDrawer({
             address: property.address.trim(),
             description: property.description.trim() || undefined,
             status: property.status,
+            units: visibleUnitRows.map((unit) => ({
+              unitNumber: unit.unitNumber.trim(),
+              rentAmount: unit.rentAmount.trim(),
+              depositAmount: unit.depositAmount.trim(),
+              ...(unit.floor.trim() ? { floor: unit.floor.trim() } : {}),
+              ...(unit.bedrooms.trim()
+                ? { bedrooms: Number(unit.bedrooms) }
+                : {}),
+              ...(unit.bathrooms.trim()
+                ? { bathrooms: Number(unit.bathrooms) }
+                : {}),
+              ...(unit.sizeSqm.trim() ? { sizeSqm: unit.sizeSqm.trim() } : {}),
+            })),
           }),
         },
       );
@@ -10600,7 +11855,18 @@ function PropertySetupDrawer({
                     <span>Property type <i aria-hidden="true">*</i></span>
                     <select
                       value={property.type}
-                      onChange={(event) => setProperty((current) => ({ ...current, type: event.target.value }))}
+                      onChange={(event) => {
+                        const type = event.target.value;
+                        setProperty((current) => ({ ...current, type }));
+                        if (type !== "HOUSE") {
+                          setUnitRows((current) => current.map((unit) => ({
+                            ...unit,
+                            bedrooms: "",
+                            bathrooms: "",
+                            sizeSqm: "",
+                          })));
+                        }
+                      }}
                     >
                       <option value="APARTMENT_BUILDING">Apartment building</option>
                       <option value="HOUSE">House</option>
@@ -10609,6 +11875,52 @@ function PropertySetupDrawer({
                       <option value="OTHER">Other</option>
                     </select>
                   </label>
+                  {isSingleUnitProperty && (
+                    <fieldset className="property-setup-unit is-single-unit property-setup-house-details">
+                      <legend>House details</legend>
+                      <p className="property-setup-intro">
+                        Add the house layout now. Rent and deposit are entered on the next step.
+                      </p>
+                      <div className="property-onboarding-fields">
+                        <label className="landlord-field">
+                          <span>Bedrooms <i aria-hidden="true">*</i></span>
+                          <input
+                            required
+                            min="0"
+                            max="100"
+                            step="1"
+                            type="number"
+                            value={visibleUnitRows[0]?.bedrooms ?? ""}
+                            onChange={(event) => updateUnit(0, "bedrooms", event.target.value)}
+                          />
+                        </label>
+                        <label className="landlord-field">
+                          <span>Bathrooms <i aria-hidden="true">*</i></span>
+                          <input
+                            required
+                            min="0"
+                            max="100"
+                            step="1"
+                            type="number"
+                            value={visibleUnitRows[0]?.bathrooms ?? ""}
+                            onChange={(event) => updateUnit(0, "bathrooms", event.target.value)}
+                          />
+                        </label>
+                        <label className="landlord-field">
+                          <span>Size (m²) <i aria-hidden="true">*</i></span>
+                          <input
+                            required
+                            min="0.01"
+                            max="99999999.99"
+                            step="0.01"
+                            type="number"
+                            value={visibleUnitRows[0]?.sizeSqm ?? ""}
+                            onChange={(event) => updateUnit(0, "sizeSqm", event.target.value)}
+                          />
+                        </label>
+                      </div>
+                    </fieldset>
+                  )}
                   <label className="landlord-field property-setup-status-field">
                     <span>Status</span>
                     <select
@@ -10650,7 +11962,7 @@ function PropertySetupDrawer({
                 <h3>{isSingleUnitProperty ? "Main Residence" : "Build your rental spaces"}</h3>
                 <p className="property-setup-intro">
                   {isSingleUnitProperty
-                    ? "This house will have one Main Residence rental space."
+                    ? "House details are ready. Set the rent and deposit for the Main Residence."
                     : "Add and price the units in this property."}
                 </p>
                 {!isSingleUnitProperty && unitRows.length > 1 && (
@@ -10673,22 +11985,6 @@ function PropertySetupDrawer({
                         )}
                         <label className="landlord-field"><span>Monthly rent ({currency}) <i aria-hidden="true">*</i></span><input required min="1" step={amountStep} type="number" value={unit.rentAmount} onChange={(event) => updateUnit(index, "rentAmount", event.target.value)} /></label>
                         <label className="landlord-field"><span>Security deposit ({currency}) <i aria-hidden="true">*</i></span><input required min="0" step={amountStep} type="number" value={unit.depositAmount} onChange={(event) => updateUnit(index, "depositAmount", event.target.value)} /></label>
-                        {isSingleUnitProperty && (
-                          <>
-                            <label className="landlord-field">
-                              <span>Bedrooms <i aria-hidden="true">*</i></span>
-                              <input required min="0" max="100" step="1" type="number" value={unit.bedrooms} onChange={(event) => updateUnit(index, "bedrooms", event.target.value)} />
-                            </label>
-                            <label className="landlord-field">
-                              <span>Bathrooms <i aria-hidden="true">*</i></span>
-                              <input required min="0" max="100" step="1" type="number" value={unit.bathrooms} onChange={(event) => updateUnit(index, "bathrooms", event.target.value)} />
-                            </label>
-                            <label className="landlord-field">
-                              <span>Size (m²) <i aria-hidden="true">*</i></span>
-                              <input required min="0.01" max="99999999.99" step="0.01" type="number" value={unit.sizeSqm} onChange={(event) => updateUnit(index, "sizeSqm", event.target.value)} />
-                            </label>
-                          </>
-                        )}
                       </div>
                       {!isSingleUnitProperty && unitRows.length > 1 && <button className="property-setup-remove-unit" type="button" onClick={() => setUnitRows((current) => current.filter((_, rowIndex) => rowIndex !== index))}>Remove unit</button>}
                     </fieldset>
@@ -10719,10 +12015,31 @@ function PropertySetupDrawer({
           {error && <p className="property-onboarding-error" role="alert">{error}</p>}
           <footer className="landlord-form-actions">
             <button className="dashboard-secondary-button" type="button" onClick={onClose} disabled={saving}>Cancel</button>
-            <button className="dashboard-primary-button" type="submit" disabled={saving}>
-              {saving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Check size={15} />}
-              {saving ? "Creating…" : "Create property"}
-            </button>
+            {step > 0 && (
+              <button
+                className="dashboard-secondary-button"
+                type="button"
+                onClick={() => setStep((current) => Math.max(0, current - 1))}
+                disabled={saving}
+              >
+                Back
+              </button>
+            )}
+            {step < 2 ? (
+              <button
+                className="dashboard-primary-button"
+                type="button"
+                onClick={continueToNextStep}
+                disabled={saving}
+              >
+                Continue
+              </button>
+            ) : (
+              <button className="dashboard-primary-button" type="submit" disabled={saving}>
+                {saving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Check size={15} />}
+                {saving ? "Creating…" : "Create property"}
+              </button>
+            )}
           </footer>
         </form>
       </section>

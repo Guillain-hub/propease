@@ -54,6 +54,10 @@ export class RentChargesProcessor extends WorkerHost {
       await this.ensureUpcomingMoveOutInspections(now);
       await this.notifyOverdueInspections(now);
       await this.activateUpcomingTenancies(now);
+      // Catch-up: the monthly job only fires once at 00:00 on the 1st. Running it
+      // daily (it is idempotent per tenancy + period) bills leases that became
+      // active mid-month and months missed while the worker was down.
+      await this.generateMonthlyCharges(now);
       await this.updateOverdueCharges();
       await this.enqueueUpcomingRentReminders(new Date());
       return;
@@ -91,7 +95,7 @@ export class RentChargesProcessor extends WorkerHost {
       },
       select: {
         tenancyId: true,
-        startDate: true,
+        dueDay: true,
         rentAmount: true,
         tenancy: {
           select: {
@@ -108,7 +112,7 @@ export class RentChargesProcessor extends WorkerHost {
             data: {
               tenancyId: lease.tenancyId,
               period,
-              dueDate: getRentDueDate(now, lease.startDate.getUTCDate()),
+              dueDate: getRentDueDate(now, lease.dueDay),
               amount: lease.rentAmount,
               balance: lease.rentAmount,
             },

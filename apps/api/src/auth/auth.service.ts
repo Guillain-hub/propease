@@ -34,6 +34,7 @@ import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import type { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import type { GoogleAuthStartDto } from './dto/google-auth-start.dto.js';
+import type { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { ensureTrialSubscription } from '../landlord/trial-subscription.js';
 
 interface RefreshTokenClaims {
@@ -62,6 +63,7 @@ export interface AuthTokens {
 }
 
 export interface AuthAccountProfile extends AuthenticatedUser {
+  phone: string | null;
   emailVerifiedAt: Date | null;
   lastLoginAt: Date | null;
   providers: AuthProvider[];
@@ -94,6 +96,41 @@ const googleEmailFallbackErrors = new Set([
   'login_required',
 ]);
 const dummyPasswordHash = bcrypt.hash('invalid-login-timing-placeholder', 12);
+
+async function addAccountAuditLogs(
+  transaction: Prisma.TransactionClient,
+  userId: string,
+  action: string,
+  metadata?: Prisma.InputJsonValue,
+): Promise<void> {
+  const organisations = await transaction.organisation.findMany({
+    where: {
+      OR: [
+        { ownerUserId: userId },
+        {
+          members: {
+            some: { userId, status: MembershipStatus.ACTIVE },
+          },
+        },
+      ],
+    },
+    select: { id: true },
+  });
+  await Promise.all(
+    organisations.map(({ id }) =>
+      transaction.auditLog.create({
+        data: {
+          organisationId: id,
+          userId,
+          action,
+          entityType: 'user',
+          entityId: userId,
+          ...(metadata ? { metadata } : {}),
+        },
+      }),
+    ),
+  );
+}
 
 @Injectable()
 export class AuthService {
@@ -1245,6 +1282,11 @@ export class AuthService {
         },
         data: { revokedAt: new Date() },
       });
+      await addAccountAuditLogs(
+        transaction,
+        userId,
+        'account.password_updated',
+      );
     });
     const notificationSent = await this.sendPasswordChangedNotification(
       userId,
@@ -1255,6 +1297,56 @@ export class AuthService {
         ? 'Password updated successfully'
         : 'Password updated successfully, but the confirmation email could not be sent.',
     };
+  }
+
+  async updateAccountProfile(
+    userId: string,
+    input: UpdateAccountProfileDto,
+  ): Promise<{ message: string }> {
+    const name = input.name.trim();
+    const email = input.email.trim().toLowerCase();
+    const phone = input.phone?.trim() || null;
+
+    try {
+      await this.prisma.$transaction(async (transaction) => {
+        await transaction.user.update({
+          where: { id: userId },
+          data: {
+            name,
+            email,
+            ...(input.phone !== undefined ? { phone } : {}),
+          },
+        });
+        await transaction.userAuthProvider.updateMany({
+          where: { userId, provider: AuthProvider.EMAIL_PASSWORD },
+          data: { providerEmail: email },
+        });
+        await addAccountAuditLogs(
+          transaction,
+          userId,
+          'account.profile_updated',
+          {
+            fields: [
+              'name',
+              'email',
+              ...(input.phone !== undefined ? ['phone'] : []),
+            ],
+          },
+        );
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'An account already uses this email address',
+        );
+      }
+      throw error;
+    }
+
+    return { message: 'Profile updated successfully' };
   }
 
   async resetPassword(
@@ -1450,6 +1542,7 @@ export class AuthService {
         id: true,
         name: true,
         email: true,
+        phone: true,
         status: true,
         emailVerifiedAt: true,
         lastLoginAt: true,
@@ -1506,6 +1599,7 @@ export class AuthService {
       id: user.id,
       name: user.name,
       email: user.email,
+      phone: user.phone,
       emailVerifiedAt: user.emailVerifiedAt,
       lastLoginAt: user.lastLoginAt,
       providers: user.authProviders.map(({ provider }) => provider),
