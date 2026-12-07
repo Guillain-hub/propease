@@ -29,7 +29,19 @@ import { useEffect, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { LandlordSectionWorkspace } from "@/components/landlord-section-workspace";
 
-type User = { id: string; name: string; email: string };
+type User = {
+  id: string;
+  name: string;
+  email: string;
+  memberships?: Array<{
+    organisationId: string;
+    organisationName: string;
+    organisationType: "LANDLORD" | "PROPERTY_MANAGEMENT_COMPANY";
+    organisationCountry: string;
+    organisationCurrency: string;
+    role: string;
+  }>;
+};
 type Organisation = {
   role: string;
   organisation: {
@@ -130,7 +142,29 @@ type DashboardSection =
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
 ).replace(/\/+$/, "");
+const pendingLoginProfileKey = "propease:pending-login-profile";
 const inFlightJsonRequests = new Map<string, Promise<unknown>>();
+
+function takePendingLoginProfile(): { user: User } | null {
+  try {
+    const raw = window.sessionStorage.getItem(pendingLoginProfileKey);
+    window.sessionStorage.removeItem(pendingLoginProfileKey);
+    if (!raw) return null;
+    const cached = JSON.parse(raw) as { savedAt?: number; user?: User };
+    if (
+      typeof cached.savedAt !== "number" ||
+      Date.now() - cached.savedAt > 60_000 ||
+      !cached.user?.id ||
+      !cached.user.name ||
+      !cached.user.email
+    ) {
+      return null;
+    }
+    return { user: cached.user };
+  } catch {
+    return null;
+  }
+}
 
 const navigation: { label: DashboardSection; icon: LucideIcon }[] = [
   { label: "Properties", icon: Building2 },
@@ -272,41 +306,50 @@ export default function DashboardPage() {
 
     async function loadDashboard() {
       try {
-        let currentUser: { user: User };
-        try {
-          currentUser = await requestJson<{ user: User }>("/auth/me");
-        } catch (requestError) {
-          if (controller.signal.aborted) return;
-          if (!isUnauthorized(requestError)) throw requestError;
+        let currentUser = takePendingLoginProfile();
+        if (!currentUser) {
+          try {
+            currentUser = await requestJson<{ user: User }>("/auth/me");
+          } catch (requestError) {
+            if (controller.signal.aborted) return;
+            if (!isUnauthorized(requestError)) throw requestError;
 
-          const refreshResponse = await fetch(`${apiBaseUrl}/auth/refresh`, {
-            method: "POST",
-            credentials: "include",
-          });
-          if (!refreshResponse.ok) {
-            throw Object.assign(new Error("Your session has expired"), {
-              status: refreshResponse.status,
+            const refreshResponse = await fetch(`${apiBaseUrl}/auth/refresh`, {
+              method: "POST",
+              credentials: "include",
             });
+            if (!refreshResponse.ok) {
+              throw Object.assign(new Error("Your session has expired"), {
+                status: refreshResponse.status,
+              });
+            }
+            currentUser = await requestJson<{ user: User }>("/auth/me");
           }
-          currentUser = await requestJson<{ user: User }>("/auth/me");
         }
 
-        const [{ organisations }, { invitations }] = await Promise.all([
-          requestJson<{ organisations: Organisation[] }>("/organisations"),
-          requestJson<{ invitations: Invitation[] }>("/organisations/invitations"),
-        ]);
-        const membership = organisations[0] ?? null;
+        const profileMembership = currentUser.user.memberships?.[0];
+        const membership: Organisation | null = profileMembership
+          ? {
+              role: profileMembership.role,
+              organisation: {
+                id: profileMembership.organisationId,
+                name: profileMembership.organisationName,
+                type: profileMembership.organisationType,
+                country: profileMembership.organisationCountry,
+                currency: profileMembership.organisationCurrency,
+              },
+            }
+          : null;
         const organisation = membership?.organisation ?? null;
         const role = membership?.role ?? "";
         const loadPortfolioOverview = ["OWNER", "ADMIN", "MANAGER"].includes(role);
-        let properties: Property[] = [];
+        let propertiesRequest: Promise<{ properties: Property[] }> = Promise.resolve({ properties: [] });
         let overviewRequest: Promise<OverviewData | null> = Promise.resolve(null);
         let subscriptionRequest: Promise<DashboardData["subscription"]> = Promise.resolve(null);
         if (organisation && loadPortfolioOverview) {
-          const propertyResult = await requestJson<{ properties: Property[] }>(
+          propertiesRequest = requestJson<{ properties: Property[] }>(
             `/organisations/${organisation.id}/properties`,
           );
-          properties = propertyResult.properties;
           overviewRequest = requestJson<OverviewData>(
             `/organisations/${organisation.id}/landlord`,
           );
@@ -316,6 +359,10 @@ export default function DashboardPage() {
             );
           }
         }
+        const [{ invitations }, { properties }] = await Promise.all([
+          requestJson<{ invitations: Invitation[] }>("/organisations/invitations"),
+          propertiesRequest,
+        ]);
 
         if (active) {
           if (!sectionInitialized.current) {

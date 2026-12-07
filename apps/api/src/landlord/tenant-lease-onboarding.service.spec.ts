@@ -67,6 +67,8 @@ function completeAgreementFields(): LeaseAgreementFieldsInput {
     tenantIdPlace: 'Kigali',
     currency: 'RWF',
     renewalNoticeDays: 30,
+    renewalIncreasePercent: 5,
+    earlyExitPenalty: 25,
     holdoverNoticeDays: 30,
     paymentMethod: 'CASH',
     advancePaid: false,
@@ -81,6 +83,7 @@ function completeAgreementFields(): LeaseAgreementFieldsInput {
       security: 'TENANT',
       internet: 'TENANT',
       serviceCharges: 'TENANT',
+      cookingGas: 'TENANT',
     },
     inspectionNoticeHours: 48,
     subletAllowed: false,
@@ -206,11 +209,25 @@ describe('TenantLeaseOnboardingService', () => {
               internet: 'TENANT',
               serviceCharges: 'TENANT',
             },
+            customUtilities: [
+              { name: 'Solar power', icon: 'Zap', payer: 'LANDLORD' },
+            ],
           },
         },
       }),
-    ).rejects.toThrow('Choose Landlord or Tenant once');
-    expect(propertyModel.findFirst).not.toHaveBeenCalled();
+    ).resolves.toEqual(Buffer.from('pdf'));
+    expect(pdf.renderDocument).toHaveBeenLastCalledWith(
+      'Residential Rental Agreement — Draft Preview',
+      expect.arrayContaining([
+        expect.objectContaining({
+          heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
+          body: expect.stringMatching(
+            /Garbage collection: Landlord[\s\S]*Solar power: Landlord/,
+          ),
+        }),
+      ]),
+      expect.any(Object),
+    );
 
     await expect(
       service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, input),
@@ -218,12 +235,12 @@ describe('TenantLeaseOnboardingService', () => {
     expect(pdf.renderDocument).toHaveBeenCalledWith(
       'Residential Rental Agreement — Draft Preview',
       expect.arrayContaining([
-        expect.objectContaining({ heading: '1. Term of lease' }),
+        expect.objectContaining({ heading: 'ARTICLE 1 — Fixed lease term' }),
         expect.objectContaining({ heading: 'Legal review notice' }),
       ]),
       expect.any(Object),
     );
-    expect(propertyModel.findFirst).toHaveBeenCalledTimes(1);
+    expect(propertyModel.findFirst).toHaveBeenCalledTimes(2);
   });
 
   it('creates an amendment offer without changing the current lease', async () => {

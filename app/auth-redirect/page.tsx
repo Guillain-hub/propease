@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "/api/v1";
+const pendingLoginProfileKey = "propease:pending-login-profile";
 
 export default function AuthRedirectPage() {
   const router = useRouter();
@@ -19,7 +20,7 @@ export default function AuthRedirectPage() {
         if (!meRes.ok) {
           router.replace(
             tenantEntry
-              ? "/tenant-login?sessionExpired=1"
+              ? "/login?flow=tenant&sessionExpired=1"
               : "/login?sessionExpired=1",
           );
           return;
@@ -30,12 +31,32 @@ export default function AuthRedirectPage() {
         if (tenantEntry) {
           router.replace(
             user?.hasTenantAccess === true
-              ? "/tenant-portal"
-              : "/tenant-login?noAccess=1",
+              ? "/tenant"
+              : "/login?flow=tenant&noAccess=1",
           );
           return;
         }
-        if (Array.isArray(user?.memberships) && user.memberships.length > 0) {
+        if (user?.onboardingCompleted === false || user?.role == null) {
+          router.replace("/onboarding");
+          return;
+        }
+        if (user?.role === "TENANT" || user?.hasTenantAccess === true) {
+          router.replace("/tenant");
+          return;
+        }
+        if (
+          user?.role === "LANDLORD" ||
+          user?.role === "MANAGER" ||
+          (Array.isArray(user?.memberships) && user.memberships.length > 0)
+        ) {
+          try {
+            window.sessionStorage.setItem(
+              pendingLoginProfileKey,
+              JSON.stringify({ user, savedAt: Date.now() }),
+            );
+          } catch {
+            // The dashboard falls back to loading the profile from the API.
+          }
           router.replace("/dashboard");
           return;
         }
@@ -47,7 +68,7 @@ export default function AuthRedirectPage() {
       } catch {
         router.replace(
           tenantEntry
-            ? "/tenant-login?sessionExpired=1"
+            ? "/login?flow=tenant&sessionExpired=1"
             : "/login?sessionExpired=1",
         );
       }

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, X } from "lucide-react";
+import { Download, Minus, Plus, Printer, X } from "lucide-react";
 import type {
   PDFDocumentLoadingTask,
   PDFDocumentProxy,
@@ -13,10 +13,14 @@ export function LeaseAgreementPdfPreview({
   src,
   onReady,
   openLabel = "View agreement preview",
+  onEdit,
+  fileName = "PropEase-Lease-Agreement.pdf",
 }: {
   src: string;
   onReady: (ready: boolean) => void;
   openLabel?: string;
+  onEdit?: () => void;
+  fileName?: string;
 }) {
   const documentRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -26,6 +30,8 @@ export function LeaseAgreementPdfPreview({
   const [isOpen, setIsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const [zoom, setZoom] = useState(100);
 
   useEffect(() => {
     let cancelled = false;
@@ -109,10 +115,11 @@ export function LeaseAgreementPdfPreview({
         if (cancelled) return;
 
         const unscaledViewport = page.getViewport({ scale: 1 });
-        const scale = Math.min(
+        const fitScale = Math.min(
           (currentDocumentContainer.clientWidth || 760) / unscaledViewport.width,
           1.5,
         );
+        const scale = fitScale * (zoom / 100);
         const viewport = page.getViewport({ scale });
         const outputScale = Math.min(window.devicePixelRatio || 1, 2);
         const context = currentCanvas.getContext("2d");
@@ -157,7 +164,7 @@ export function LeaseAgreementPdfPreview({
       cancelled = true;
       renderTask?.cancel();
     };
-  }, [isOpen, onReady, pageCount, pageNumber, pdfDocument]);
+  }, [isOpen, onReady, pageCount, pageNumber, pdfDocument, zoom]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -187,19 +194,72 @@ export function LeaseAgreementPdfPreview({
         aria-modal="true"
         aria-labelledby="lease-agreement-pdf-title"
       >
-        <header className="lease-agreement-pdf-header">
-          <div>
-            <h2 id="lease-agreement-pdf-title">Agreement preview</h2>
-            <p>Review each page before sending the lease.</p>
+        <header className="lease-agreement-pdf-header lease-agreement-pdf-toolbar">
+          <div className="lease-agreement-pdf-file">
+            <span className="lease-agreement-pdf-badge">PDF</span>
+            <div>
+              <h2 id="lease-agreement-pdf-title" title={fileName}>{fileName}</h2>
+              <p>Generated from lease fields</p>
+            </div>
           </div>
-          <button
-            type="button"
-            className="lease-agreement-pdf-close"
-            aria-label="Close agreement preview"
-            onClick={() => setIsOpen(false)}
-          >
-            <X size={20} aria-hidden="true" />
-          </button>
+          <div className="lease-agreement-pdf-toolbar-actions">
+            <button type="button" aria-label="Zoom out" onClick={() => setZoom((current) => Math.max(80, current - 10))} disabled={zoom <= 80}>
+              <Minus size={15} aria-hidden="true" />
+            </button>
+            <span>{zoom}%</span>
+            <button type="button" aria-label="Zoom in" onClick={() => setZoom((current) => Math.min(120, current + 10))} disabled={zoom >= 120}>
+              <Plus size={15} aria-hidden="true" />
+            </button>
+            <span className="lease-agreement-pdf-page-count" aria-live="polite">
+              Page {pageCount ? pageNumber : 0} of {pageCount}
+            </span>
+            {onEdit && (
+              <button type="button" className="lease-agreement-preview-edit" onClick={onEdit}>
+                Edit
+              </button>
+            )}
+            <button
+              type="button"
+              className="lease-agreement-pdf-download"
+              onClick={async () => {
+                try {
+                  setDownloadError("");
+                  const response = await fetch(src);
+                  if (!response.ok) {
+                    throw new Error(`The lease PDF could not be downloaded (${response.status}).`);
+                  }
+                  const blob = await response.blob();
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = fileName;
+                  link.click();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                } catch (downloadFailure) {
+                  setDownloadError(
+                    downloadFailure instanceof Error
+                      ? downloadFailure.message
+                      : "The lease PDF could not be downloaded.",
+                  );
+                }
+              }}
+            >
+              <Download size={15} aria-hidden="true" />
+              Download PDF
+            </button>
+            <button type="button" onClick={() => window.print()}>
+              <Printer size={15} aria-hidden="true" />
+              Print
+            </button>
+            <button
+              type="button"
+              className="lease-agreement-pdf-close"
+              aria-label="Close agreement preview"
+              onClick={() => setIsOpen(false)}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
         </header>
         <div className="lease-agreement-pdf-document" ref={documentRef}>
           {loading && (
@@ -210,6 +270,9 @@ export function LeaseAgreementPdfPreview({
           {error && (
             <p className="lease-agreement-pdf-error" role="alert">{error}</p>
           )}
+          {downloadError && (
+            <p className="lease-agreement-pdf-error" role="alert">{downloadError}</p>
+          )}
           <canvas
             className="lease-agreement-pdf-page"
             ref={canvasRef}
@@ -217,31 +280,6 @@ export function LeaseAgreementPdfPreview({
             hidden={loading || Boolean(error)}
           />
         </div>
-        <footer className="lease-agreement-pdf-controls">
-          <button
-            type="button"
-            aria-label="Previous page"
-            onClick={() => setPageNumber((current) => Math.max(1, current - 1))}
-            disabled={loading || Boolean(error) || pageNumber <= 1}
-          >
-            <ChevronLeft size={18} aria-hidden="true" />
-            <span>Previous</span>
-          </button>
-          <span aria-live="polite">
-            Page {pageCount ? pageNumber : 0} of {pageCount}
-          </span>
-          <button
-            type="button"
-            aria-label="Next page"
-            onClick={() =>
-              setPageNumber((current) => Math.min(pageCount, current + 1))
-            }
-            disabled={loading || Boolean(error) || pageNumber >= pageCount}
-          >
-            <span>Next</span>
-            <ChevronRight size={18} aria-hidden="true" />
-          </button>
-        </footer>
       </section>
     </div>
   ) : null;

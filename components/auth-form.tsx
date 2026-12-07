@@ -2,10 +2,9 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Eye, EyeOff } from "lucide-react";
+import { ArrowLeft, Eye, EyeOff, Mail } from "lucide-react";
 
 type AuthFormProps = { mode: "login" | "register" };
-type Feedback = { kind: "success" | "error" | "info"; message: string };
 type ApiError = { message?: string | string[] };
 
 const apiBaseUrl = (
@@ -14,249 +13,150 @@ const apiBaseUrl = (
 
 export function AuthForm({ mode }: AuthFormProps) {
   const router = useRouter();
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
-  const [invitationToken, setInvitationToken] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [email, setEmail] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const [invitationToken, setInvitationToken] = useState("");
   const [loginMethod, setLoginMethod] = useState<"choice" | "password" | "otp">(
-    mode === "login" ? "choice" : "password",
+    "choice",
   );
   const [otpRequested, setOtpRequested] = useState(false);
   const [otpCode, setOtpCode] = useState("");
-  const [googleLinkPending, setGoogleLinkPending] = useState(false);
+  const [email, setEmail] = useState("");
+  const [otpLinkRequired, setOtpLinkRequired] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [tenantFlow, setTenantFlow] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const isRegister = mode === "register";
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (isRegister) setInvitationToken(params.get("invitation"));
-    if (params.get("googleLink") === "required") {
-      setEmail(params.get("email") ?? "");
+    setTenantFlow(params.get("flow") === "tenant");
+    setInvitationToken(params.get("invitation") ?? "");
+    if (!isRegister && params.get("googleFallback") === "otp") {
+      setExpanded(true);
+      setLoginMethod("otp");
+    }
+    if (!isRegister && params.get("googleLink") === "required") {
+      setExpanded(true);
       setLoginMethod("otp");
       setOtpRequested(true);
-      setGoogleLinkPending(true);
+      setOtpLinkRequired(true);
+      setEmail(params.get("email") ?? "");
       setResendCooldown(60);
-      setFeedback({
-        kind: "success",
-        message:
-          "Enter the verification code sent to your email to securely link Google to your PropEase account.",
-      });
-    } else if (params.get("googleFallback") === "otp") {
-      setLoginMethod("otp");
-      setOtpRequested(false);
-      setOtpCode("");
-      setFeedback({
-        kind: "info",
-        message:
-          "Google couldn't sign in silently in this browser. Enter your PropEase email to continue with a verification code.",
-      });
+      setFeedback("Enter the verification code sent to your email to securely link Google to your PropEase account.");
+    }
+    if (params.get("authError") === "google") {
+      setFeedback("Google sign-in could not be completed. Try again or use email and password.");
     } else if (params.get("sessionExpired") === "1") {
-      setFeedback({
-        kind: "error",
-        message: "Your session has expired. Please sign in again.",
-      });
+      setFeedback("Your session has expired. Please sign in again.");
     } else if (params.get("noAccess") === "1") {
-      setFeedback({
-        kind: "error",
-        message: "This account does not currently have an active PropEase workspace.",
-      });
-    } else if (params.get("authError") === "google") {
-      setFeedback({
-        kind: "error",
-        message:
-          "Google sign-in could not be completed. Try again, or use your email and password.",
-      });
+      setFeedback("No active tenant profile is linked to this account. Contact your property manager.");
     }
   }, [isRegister]);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
-    const timer = window.setTimeout(
-      () => setResendCooldown((current) => Math.max(0, current - 1)),
-      1000,
-    );
+    const timer = window.setTimeout(() => setResendCooldown((value) => Math.max(0, value - 1)), 1000);
     return () => window.clearTimeout(timer);
   }, [resendCooldown]);
 
   async function continueWithGoogle() {
-    if (isSubmitting) return;
-    const form = formRef.current;
-    const values = form ? new FormData(form) : null;
-    const currentInvitation =
-      invitationToken ??
-      new URLSearchParams(window.location.search).get("invitation");
-    const payload = {
-      flow: isRegister ? "register" : "login",
-      ...(isRegister
-        ? {
-            name: String(values?.get("name") ?? "").trim(),
-            ...(currentInvitation
-              ? { invitationToken: currentInvitation }
-              : {
-                  organisationName: String(
-                    values?.get("organisationName") ?? "",
-                  ).trim(),
-                  organisationType: String(
-                    values?.get("organisationType") ?? "",
-                  ),
-                }),
-          }
-        : {}),
-    };
-
-    if (isRegister) {
-      const requiredFields = currentInvitation
-        ? ["auth-name"]
-        : ["auth-name", "auth-organisation", "auth-organisation-type"];
-      const invalid = requiredFields
-        .map((id) => form?.querySelector<HTMLInputElement | HTMLSelectElement>(`#${id}`))
-        .find((field) => !field || !field.checkValidity());
-      if (invalid) {
-        invalid?.reportValidity();
-        return;
-      }
-    }
-
-    setIsSubmitting(true);
-    setFeedback(null);
+    setSubmitting(true);
+    setFeedback("");
     try {
       const response = await fetch(`${apiBaseUrl}/auth/google/start`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          flow: isRegister ? "register" : tenantFlow ? "tenant" : "login",
+          ...(invitationToken ? { invitationToken } : {}),
+        }),
       });
-      let result: (ApiError & { authorizationUrl?: string }) | undefined;
-      try {
-        result = (await response.json()) as ApiError & {
-          authorizationUrl?: string;
-        };
-      } catch {
+      const result = await response.json() as ApiError & { authorizationUrl?: string };
+      if (!response.ok || !result.authorizationUrl) {
         throw new Error(
-          response.status >= 500
-            ? "Google sign-in is temporarily unavailable. Please make sure the API is running and try again."
-            : "Google sign-in returned an unexpected response. Please try again.",
-        );
-      }
-      if (!response.ok || !result?.authorizationUrl) {
-        const apiMessage = Array.isArray(result?.message)
-          ? result.message.join(". ")
-          : result?.message;
-        throw new Error(
-          apiMessage ||
-            (response.status >= 500
-              ? "Google sign-in is temporarily unavailable. Please try again."
-              : "Google sign-in is currently unavailable."),
+          Array.isArray(result.message)
+            ? result.message.join(". ")
+            : result.message || "Google sign-in is currently unavailable.",
         );
       }
       window.location.assign(result.authorizationUrl);
     } catch (error) {
-      setFeedback({
-        kind: "error",
-        message:
-          error instanceof TypeError
-            ? "Couldn't reach the PropEase API. Make sure it is running and try again."
-            : error instanceof Error
-              ? error.message
-              : "Google sign-in could not be started.",
-      });
-      setIsSubmitting(false);
+      setFeedback(error instanceof Error ? error.message : "Could not start Google sign-in.");
+      setSubmitting(false);
     }
   }
 
-  async function submitEmailCode(verifyCode: boolean) {
+  async function submitEmailCode(verifyOverride?: boolean) {
+    const verifyCode = verifyOverride ?? otpRequested;
     if (!email.trim()) {
-      setFeedback({ kind: "error", message: "Enter your email address first." });
+      setFeedback("Enter your email address first.");
       return;
     }
     if (verifyCode && !/^\d{6}$/.test(otpCode)) {
-      setFeedback({ kind: "error", message: "Enter the 6-digit verification code." });
+      setFeedback("Enter the 6-digit verification code.");
       return;
     }
 
-    setIsSubmitting(true);
-    setFeedback(null);
+    setSubmitting(true);
+    setFeedback("");
     try {
-      const response = await fetch(
-        `${apiBaseUrl}/auth/email-code/${verifyCode ? "verify" : "request"}`,
-        {
+      const codeEndpoint = tenantFlow
+        ? `${apiBaseUrl}/auth/tenant-login/${verifyCode ? "verify-code" : "request-code"}`
+        : `${apiBaseUrl}/auth/email-code/${verifyCode ? "verify" : "request"}`;
+      const response = await fetch(codeEndpoint, {
           method: "POST",
           credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(
-            verifyCode ? { email: email.trim(), code: otpCode } : { email: email.trim() },
+            verifyCode
+              ? { email: email.trim(), code: otpCode }
+              : { email: email.trim() },
           ),
-        },
-      );
-      let responseBody: ApiError | undefined;
-      try {
-        responseBody = (await response.json()) as ApiError;
-      } catch {
-        responseBody = undefined;
-      }
+      });
+      const result = await response.json() as ApiError;
       if (!response.ok) {
-        const apiMessage = Array.isArray(responseBody?.message)
-          ? responseBody.message.join(". ")
-          : responseBody?.message;
         throw new Error(
-          apiMessage ||
-            (response.status >= 500
-              ? "The service is temporarily unavailable. Please try again."
-              : "We couldn't complete your request. Check your details and try again."),
+          Array.isArray(result.message)
+            ? result.message.join(". ")
+            : result.message || "We couldn't complete your request.",
         );
       }
-
       if (verifyCode) {
-        router.replace("/auth-redirect");
+        router.replace(tenantFlow ? "/auth-redirect?flow=tenant" : "/auth-redirect");
         return;
       }
       setOtpRequested(true);
       setOtpCode("");
       setResendCooldown(60);
-      setFeedback({
-        kind: "success",
-        message:
-          typeof responseBody?.message === "string"
-            ? responseBody.message
-            : "If an account exists with this email, a verification code has been sent.",
-      });
+      setFeedback("If an account exists with this email, a 6-digit code has been sent.");
     } catch (error) {
-      setFeedback({
-        kind: "error",
-        message:
-          error instanceof TypeError
-            ? "Couldn't reach the PropEase API. Make sure it is running and try again."
-            : error instanceof Error
-              ? error.message
-              : "Something went wrong. Please try again.",
-      });
+      setFeedback(error instanceof Error ? error.message : "Could not send the verification code.");
     } finally {
-      setIsSubmitting(false);
+      setSubmitting(false);
     }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isSubmitting) return;
-
-    setFeedback(null);
     if (!isRegister && loginMethod === "otp") {
       await submitEmailCode(otpRequested);
       return;
     }
+    setSubmitting(true);
+    setFeedback("");
     const formData = new FormData(event.currentTarget);
     const password = String(formData.get("password") ?? "");
-
-    if (isRegister && password !== String(formData.get("confirmPassword") ?? "")) {
-      const confirmationField =
-        event.currentTarget.elements.namedItem("confirmPassword");
-      if (confirmationField instanceof HTMLInputElement) {
-        confirmationField.focus();
+    if (isRegister) {
+      const confirmPassword = String(formData.get("confirmPassword") ?? "");
+      if (password !== confirmPassword) {
+        setFeedback("Passwords do not match.");
+        setSubmitting(false);
+        return;
       }
-      setFeedback({ kind: "error", message: "Passwords do not match." });
-      return;
     }
 
     const payload = isRegister
@@ -264,320 +164,192 @@ export function AuthForm({ mode }: AuthFormProps) {
           name: String(formData.get("name") ?? "").trim(),
           email: String(formData.get("email") ?? "").trim(),
           password,
-          ...(invitationToken
-            ? { invitationToken }
-            : {
-                organisationName: String(
-                  formData.get("organisationName") ?? "",
-                ).trim(),
-                organisationType: String(formData.get("organisationType") ?? ""),
-              }),
+          ...(invitationToken ? { invitationToken } : {}),
         }
       : {
           email: String(formData.get("email") ?? "").trim(),
           password,
         };
 
-    setIsSubmitting(true);
-
     try {
-      const response = await fetch(
-        `${apiBaseUrl}/auth/${isRegister ? "register" : "login"}`,
-        {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        },
-      );
-
-      let responseBody: ApiError | undefined;
-      try {
-        responseBody = (await response.json()) as ApiError;
-      } catch {
-        responseBody = undefined;
-      }
-
+      const authRoute = isRegister
+        ? "register"
+        : tenantFlow
+          ? "tenant-login"
+          : "login";
+      const response = await fetch(`${apiBaseUrl}/auth/${authRoute}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json() as ApiError;
       if (!response.ok) {
-        const apiMessage = Array.isArray(responseBody?.message)
-          ? responseBody.message.join(". ")
-          : responseBody?.message;
         throw new Error(
-          apiMessage ||
-            (response.status >= 500
-              ? "The service is temporarily unavailable. Please try again."
-              : "We couldn't complete your request. Check your details and try again."),
+          Array.isArray(result.message)
+            ? result.message.join(". ")
+            : result.message || "We couldn't complete your request.",
         );
       }
-
-      router.replace("/auth-redirect");
+      router.replace(tenantFlow ? "/auth-redirect?flow=tenant" : "/auth-redirect");
     } catch (error) {
-      setFeedback({
-        kind: "error",
-        message:
-          error instanceof TypeError
-            ? "Couldn't reach the PropEase API. Make sure it is running and try again."
-            : error instanceof Error
-              ? error.message
-              : "Something went wrong. Please try again.",
-      });
-    } finally {
-      setIsSubmitting(false);
+      setFeedback(error instanceof Error ? error.message : "Something went wrong.");
+      setSubmitting(false);
     }
   }
 
   return (
-    <form className="auth-form" onSubmit={handleSubmit} ref={formRef}>
-      {isRegister && (
-        <>
-          <div className="form-field">
-            <label htmlFor="auth-name">Full name <span className="required-field-marker" aria-hidden="true">*</span></label>
-            <input
-              id="auth-name"
-              name="name"
-              autoComplete="name"
-              placeholder="Your name"
-              minLength={2}
-              maxLength={160}
-              required
-            />
-          </div>
-          {invitationToken ? (
-            <p className="auth-intro">
-              You were invited to a landlord workspace. Register with the email
-              address that received the invitation to join it.
-            </p>
-          ) : (
-            <>
-          <div className="form-field">
-            <label htmlFor="auth-organisation">Organisation name <span className="required-field-marker" aria-hidden="true">*</span></label>
-            <input
-              id="auth-organisation"
-              name="organisationName"
-              autoComplete="organization"
-              placeholder="Your business or portfolio name"
-              minLength={2}
-              maxLength={180}
-              required
-            />
-          </div>
-          <div className="form-field">
-            <label htmlFor="auth-organisation-type">I am a <span className="required-field-marker" aria-hidden="true">*</span></label>
-            <select
-              id="auth-organisation-type"
-              name="organisationType"
-              defaultValue="LANDLORD"
-              required
-            >
-              <option value="LANDLORD">Landlord</option>
-              <option value="PROPERTY_MANAGEMENT_COMPANY">
-                Property management company
-              </option>
-            </select>
-          </div>
-            </>
-          )}
-        </>
-      )}
-      {!googleLinkPending && (isRegister || loginMethod === "choice") && (
-        <>
-          <button
-            type="button"
-            className="auth-google-button"
-            disabled={isSubmitting}
-            onClick={() => void continueWithGoogle()}
-          >
-            <span className="auth-google-mark" aria-hidden="true">G</span>
-            {isSubmitting ? "Connecting to Google..." : "Continue with Google"}
+    <form className="stripe-auth-form" onSubmit={handleSubmit} ref={formRef}>
+      {!expanded ? (
+        <div className="stripe-auth-options">
+          <button type="button" className="stripe-google-button" onClick={() => void continueWithGoogle()} disabled={submitting}>
+            <span className="stripe-google-icon" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="18" height="18">
+                <path fill="#4285F4" d="M17.64 9.2c0-.63-.06-1.23-.16-1.8H9v3.4h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.88 2.68-6.58z"/>
+                <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.22l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z"/>
+                <path fill="#FBBC05" d="M3.96 10.67A5.41 5.41 0 0 1 3.68 9c0-.58.1-1.15.28-1.67V4.99H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.01l3-2.34z"/>
+                <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.58A8.65 8.65 0 0 0 9 0 9 9 0 0 0 .96 4.99l3 2.34C4.67 5.16 6.66 3.58 9 3.58z"/>
+              </svg>
+            </span>
+            Continue with Google
           </button>
-          <div className="auth-divider">
-            <span>{isRegister ? "or continue with email" : "or"}</span>
+          <button type="button" className="stripe-email-button" onClick={() => { setExpanded(true); setLoginMethod(tenantFlow ? "otp" : "password"); }}>
+            <Mail size={18} aria-hidden="true" />
+            {tenantFlow ? "Continue with email code" : "Continue with email & password"}
+          </button>
+        </div>
+      ) : (
+        <>
+          <button type="button" className="stripe-back-button" onClick={() => { setExpanded(false); setLoginMethod("choice"); setOtpRequested(false); setOtpCode(""); setFeedback(""); }}>
+            <ArrowLeft size={16} aria-hidden="true" />
+            All options
+          </button>
+          {isRegister && (
+            <div className="stripe-field">
+              <label htmlFor="auth-name">Full name</label>
+              <input id="auth-name" name="name" autoComplete="name" minLength={2} maxLength={160} placeholder="Your full name" required />
+            </div>
+          )}
+          <div className="stripe-field">
+            <label htmlFor="auth-email">Email</label>
+            <input
+              id="auth-email"
+              name="email"
+              type="email"
+              autoComplete="email"
+              maxLength={320}
+              placeholder="you@example.com"
+              required
+              value={email}
+              readOnly={otpLinkRequired}
+              onChange={(event) => {
+                setEmail(event.currentTarget.value);
+                if (!otpLinkRequired) {
+                  setOtpRequested(false);
+                  setOtpCode("");
+                  setResendCooldown(0);
+                }
+              }}
+            />
           </div>
           {!isRegister && (
             <button
               type="button"
-              className="auth-login-choice-button"
+              className="stripe-back-button"
               onClick={() => {
-                setLoginMethod("password");
-                setFeedback(null);
-              }}
-            >
-              Use email and password
-            </button>
-          )}
-        </>
-      )}
-      {(isRegister || loginMethod !== "choice") && (
-        <div className="form-field">
-          <label htmlFor="auth-email">{invitationToken ? "Invited email address" : "Email address"} <span className="required-field-marker" aria-hidden="true">*</span></label>
-          <input
-            id="auth-email"
-            name="email"
-            type="email"
-            autoComplete="email"
-            placeholder="you@example.com"
-            maxLength={320}
-            required
-            value={email}
-            onChange={(event) => {
-              setEmail(event.currentTarget.value);
-              if (loginMethod === "otp" && otpRequested && !googleLinkPending) {
+                setLoginMethod((method) => method === "otp" ? "password" : "otp");
                 setOtpRequested(false);
                 setOtpCode("");
-                setResendCooldown(0);
-              }
-            }}
-            readOnly={googleLinkPending}
-          />
-        </div>
-      )}
-      {isRegister || loginMethod === "password" ? (
-        <div className="form-field">
-          <label htmlFor="auth-password">Password <span className="required-field-marker" aria-hidden="true">*</span></label>
-          <span className="auth-password-input">
-            <input
-              id="auth-password"
-              name="password"
-              type={showPassword ? "text" : "password"}
-            autoComplete={isRegister ? "new-password" : "current-password"}
-              minLength={12}
-              maxLength={128}
-              placeholder={isRegister ? "At least 12 characters" : "Your password"}
-              required
-            />
-            <button
-              className="auth-password-toggle"
-              type="button"
-              aria-label={showPassword ? "Hide password" : "Show password"}
-              aria-pressed={showPassword}
-              onClick={() => setShowPassword((visible) => !visible)}
+                setFeedback("");
+              }}
             >
-              {showPassword ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+              {loginMethod === "otp" ? "Use password instead" : "Use an email code instead"}
             </button>
-          </span>
-        </div>
-      ) : otpRequested ? (
-        <div className="form-field">
-          <label htmlFor="auth-code">6-digit verification code</label>
-          <div className="auth-code-input-shell">
-            <div className="auth-code-cells" aria-hidden="true">
-              {Array.from({ length: 6 }, (_, index) => (
-                <span
-                  key={index}
-                  className={`auth-code-cell${otpCode[index] ? " is-filled" : ""}${Math.min(otpCode.length, 5) === index ? " is-active" : ""}`}
-                >
-                  {otpCode[index] || <span className="auth-code-placeholder">·</span>}
-                </span>
-              ))}
+          )}
+          {!isRegister && loginMethod === "otp" && otpRequested ? (
+            <div className="stripe-field">
+              <label htmlFor="auth-code">6-digit verification code</label>
+              <div className="stripe-otp-control">
+                <div className="stripe-otp-digits" aria-hidden="true">
+                  {Array.from({ length: 6 }, (_, index) => (
+                    <span
+                      key={index}
+                      className={`${otpCode[index] ? "is-filled" : ""}${Math.min(otpCode.length, 5) === index ? " is-active" : ""}`}
+                    >
+                      {otpCode[index] || ""}
+                    </span>
+                  ))}
+                </div>
+                <input
+                  id="auth-code"
+                  className="stripe-otp-input"
+                  name="code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(event) => setOtpCode(event.currentTarget.value.replace(/\D/g, "").slice(0, 6))}
+                  aria-label="6-digit verification code"
+                  required
+                />
+              </div>
+              <button
+                type="button"
+                className="stripe-back-button"
+                disabled={resendCooldown > 0}
+                onClick={() => {
+                  void submitEmailCode(false);
+                }}
+              >
+                {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend code"}
+              </button>
             </div>
-            <input
-              id="auth-code"
-              className="auth-code-native-input"
-              name="code"
-              type="text"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              pattern="[0-9]{6}"
-              maxLength={6}
-              required
-              value={otpCode}
-              onChange={(event) => setOtpCode(event.currentTarget.value.replace(/\D/g, "").slice(0, 6))}
-            />
+          ) : !isRegister && loginMethod === "otp" ? null : (
+          <div className="stripe-field">
+            <div className="stripe-label-row">
+              <label htmlFor="auth-password">Password</label>
+              {!isRegister && <a href="/forgot-password">Forgot your password?</a>}
+            </div>
+            <div className="stripe-password">
+              <input
+                id="auth-password"
+                name="password"
+                type={showPassword ? "text" : "password"}
+                autoComplete={isRegister ? "new-password" : "current-password"}
+                minLength={12}
+                maxLength={128}
+                placeholder={isRegister ? "At least 12 characters" : "Your password"}
+                required
+              />
+              <button type="button" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword((value) => !value)}>
+                {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+              </button>
+            </div>
           </div>
-        </div>
-      ) : null}
-      {isRegister && (
-        <div className="form-field">
-          <label htmlFor="auth-confirm-password">Confirm password <span className="required-field-marker" aria-hidden="true">*</span></label>
-          <input
-            id="auth-confirm-password"
-            name="confirmPassword"
-            type="password"
-            autoComplete="new-password"
-            minLength={12}
-            maxLength={128}
-            placeholder="Re-enter your password"
-            required
-          />
-        </div>
+          )}
+          {isRegister && (
+            <div className="stripe-field">
+              <label htmlFor="auth-confirm-password">Confirm password</label>
+              <input id="auth-confirm-password" name="confirmPassword" type="password" autoComplete="new-password" minLength={12} maxLength={128} required />
+            </div>
+          )}
+          {!isRegister && loginMethod === "password" && (
+            <label className="stripe-checkbox">
+              <input type="checkbox" name="staySignedIn" defaultChecked />
+              <span>Stay signed in for a week</span>
+            </label>
+          )}
+          {feedback && <div className="stripe-feedback" role="alert">{feedback}</div>}
+          <button type="submit" className="stripe-submit" disabled={submitting}>
+            {submitting
+              ? (isRegister ? "Creating account..." : otpRequested ? "Verifying code..." : loginMethod === "otp" ? "Sending code..." : "Signing in...")
+              : (isRegister ? "Continue" : loginMethod === "otp" ? otpRequested ? "Verify code" : "Send code" : "Sign in")}
+          </button>
+        </>
       )}
-      {(isRegister || loginMethod !== "choice") && (
-        <button
-          type="submit"
-          className="button button-primary button-large"
-          disabled={isSubmitting}
-        >
-          {isSubmitting
-            ? isRegister
-              ? "Creating account..."
-              : loginMethod === "otp"
-                ? otpRequested
-                  ? "Verifying code..."
-                  : "Sending code..."
-                : "Signing in..."
-            : isRegister
-              ? "Create account"
-              : loginMethod === "otp"
-                ? otpRequested
-                  ? "Verify code"
-                  : "Continue"
-                : "Sign In"}{" "}
-          {!isSubmitting && <span>→</span>}
-        </button>
-      )}
-      {!isRegister && !googleLinkPending && loginMethod !== "choice" && (
-        <button
-          type="button"
-          className="auth-login-choice-button"
-          disabled={isSubmitting}
-          onClick={() => {
-            setLoginMethod(loginMethod === "otp" ? "password" : "otp");
-            setOtpRequested(false);
-            setOtpCode("");
-            setFeedback(null);
-          }}
-        >
-          {loginMethod === "otp"
-            ? "Use email and password instead"
-            : "Continue with Email (OTP)"}
-        </button>
-      )}
-      {!isRegister && !googleLinkPending && loginMethod !== "choice" && (
-        <button
-          type="button"
-          className="auth-login-choice-button"
-          disabled={isSubmitting}
-          onClick={() => {
-            setLoginMethod("choice");
-            setOtpRequested(false);
-            setOtpCode("");
-            setResendCooldown(0);
-            setFeedback(null);
-          }}
-        >
-          Back to sign-in options
-        </button>
-      )}
-      {!isRegister && loginMethod === "otp" && otpRequested && (
-        <button
-          type="button"
-          className="auth-switch"
-          disabled={isSubmitting || resendCooldown > 0}
-          onClick={() => void submitEmailCode(false)}
-        >
-          {resendCooldown > 0
-            ? `Resend code in ${resendCooldown}s`
-            : "Resend code"}
-        </button>
-      )}
-      {feedback && (
-        <p
-          className={`auth-feedback auth-feedback-${feedback.kind}`}
-          role={feedback.kind === "error" ? "alert" : "status"}
-        >
-          {feedback.message}
-        </p>
-      )}
+      {!expanded && feedback && <div className="stripe-feedback" role="alert">{feedback}</div>}
     </form>
   );
 }

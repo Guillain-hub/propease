@@ -14,6 +14,14 @@ enum UserStatus {
   @@map("user_status")
 }
 
+enum AccountRole {
+  TENANT
+  LANDLORD
+  MANAGER
+
+  @@map("account_role")
+}
+
 enum AuthProvider {
   EMAIL_PASSWORD
   EMAIL_OTP
@@ -322,6 +330,8 @@ model User {
   name                           String                    @db.VarChar(160)
   email                          String                    @unique @db.VarChar(320)
   phone                          String?                   @db.VarChar(32)
+  role                           AccountRole?
+  onboardingCompleted            Boolean                   @default(false) @map("onboarding_completed")
   passwordHash                   String                    @map("password_hash") @db.VarChar(255)
   emailVerifiedAt                DateTime?                 @map("email_verified_at") @db.Timestamptz(6)
   lastLoginAt                    DateTime?                 @map("last_login_at") @db.Timestamptz(6)

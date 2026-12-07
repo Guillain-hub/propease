@@ -27,6 +27,7 @@ import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { RequestEmailLoginCodeDto } from './dto/request-email-login-code.dto.js';
 import { VerifyEmailLoginCodeDto } from './dto/verify-email-login-code.dto.js';
+import { CompleteOnboardingDto } from './dto/complete-onboarding.dto.js';
 import type { AccessTokenClaims } from './auth.types.js';
 import type { AuthAccountProfile, AuthTokens } from './auth.service.js';
 
@@ -178,7 +179,7 @@ export class AuthController {
             302,
             this.auth.frontendUrl(
               fallbackFlow === 'tenant'
-                ? '/tenant-login?googleFallback=otp'
+                ? '/login?flow=tenant&googleFallback=otp'
                 : '/login?googleFallback=otp',
             ),
           );
@@ -195,8 +196,9 @@ export class AuthController {
         request.cookies?.[googleStateCookie],
       );
       if ('linkRequired' in result) {
-        const path = result.tenantFlow ? '/tenant-login' : '/login';
+        const path = '/login';
         const query = new URLSearchParams({
+          ...(result.tenantFlow ? { flow: 'tenant' } : {}),
           googleLink: 'required',
           email: result.email,
         });
@@ -221,7 +223,7 @@ export class AuthController {
         302,
         this.auth.frontendUrl(
           request.cookies?.[googleFlowCookie] === 'tenant'
-            ? '/tenant-login?authError=google'
+            ? '/login?flow=tenant&authError=google'
             : '/login?authError=google',
         ),
       );
@@ -265,6 +267,7 @@ export class AuthController {
     @Res({ passthrough: true }) response: Response,
   ): Promise<void> {
     await this.auth.logout(request.cookies?.[refreshCookie]);
+    response.clearCookie(accessCookie, this.cookieOptions('/'));
     response.clearCookie(accessCookie, this.cookieOptions('/api/v1'));
     response.clearCookie(refreshCookie, this.cookieOptions('/api/v1/auth'));
   }
@@ -287,6 +290,17 @@ export class AuthController {
     return this.auth.updateAccountProfile(user.sub, input);
   }
 
+  @Post('onboarding')
+  @UseGuards(JwtAccessGuard)
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  completeOnboarding(
+    @CurrentUser() user: AccessTokenClaims,
+    @Body() input: CompleteOnboardingDto,
+  ) {
+    return this.auth.completeOnboarding(user.sub, input);
+  }
+
   @Patch('password')
   @UseGuards(JwtAccessGuard)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
@@ -306,8 +320,9 @@ export class AuthController {
     response: Response,
     tokens: AuthTokens,
   ): void {
+    response.clearCookie(accessCookie, this.cookieOptions('/api/v1'));
     response.cookie(accessCookie, tokens.accessToken, {
-      ...this.cookieOptions('/api/v1'),
+      ...this.cookieOptions('/'),
       maxAge: 15 * 60 * 1000,
     });
     response.cookie(refreshCookie, tokens.refreshToken, {

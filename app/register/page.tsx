@@ -1,21 +1,22 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
 import { AuthForm } from "@/components/auth-form";
 
 export const metadata: Metadata = { title: "Create an account" };
 
 export default function RegisterPage() {
   return (
-    <section className="auth-page">
-      <div className="auth-card">
-        <span className="eyebrow"><span className="eyebrow-dot" />GET STARTED</span>
-        <h1>Create your PropEase account.</h1>
-        <p className="auth-intro">Start building a more organised way to manage your properties.</p>
-        <AuthForm mode="register" />
-        <p className="auth-switch">Already have an account? <Link href="/login">Log in <ArrowUpRight size={14} /></Link></p>
+    <section className="auth-entry-page">
+      <div className="stripe-auth-card auth-entry-card">
+        <div className="auth-entry-content">
+          <h1>Create your account</h1>
+          <p className="auth-entry-subtitle">Create your account to start managing your property portfolio.</p>
+          <AuthForm mode="register" />
+          <div className="stripe-auth-footer">
+            Already have an account? <Link href="/login">Sign in</Link>
+          </div>
+        </div>
       </div>
-      <div className="auth-side"><div className="auth-side-decoration"><span /><span /></div><span className="eyebrow"><span className="eyebrow-dot" />A BETTER WAY TO GET ORGANISED</span><h2>Make room for<br /><span>the bigger picture.</span></h2><p>PropEase brings the essential details of property management into one connected workspace.</p><div className="auth-side-mark">P<span>.</span></div></div>
     </section>
   );
 }

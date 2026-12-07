@@ -233,6 +233,21 @@ function isUniqueConflict(error: unknown): boolean {
   );
 }
 
+function assertHouseUnitDetails(propertyType: PropertyType, unit: UnitInput): void {
+  if (
+    propertyType === PropertyType.HOUSE &&
+    (unit.bedrooms === undefined ||
+      unit.bathrooms === undefined ||
+      unit.sizeSqm === undefined ||
+      !/^\d{1,8}(\.\d{1,2})?$/.test(unit.sizeSqm) ||
+      Number(unit.sizeSqm) <= 0)
+  ) {
+    throw new BadRequestException(
+      'House rental spaces require bedrooms, bathrooms and a positive size in square metres',
+    );
+  }
+}
+
 @Injectable()
 export class LandlordService {
   private readonly logger = new Logger(LandlordService.name);
@@ -860,20 +875,10 @@ export class LandlordService {
     if (role === MembershipRole.MANAGER && input.propertyOwnerId) {
       throw new ForbiddenException('Only owners and administrators can assign property ownership');
     }
-    if (
-      input.type === PropertyType.HOUSE &&
-      input.units?.some((unit) =>
-        unit.bedrooms === undefined ||
-        unit.bathrooms === undefined ||
-        unit.sizeSqm === undefined ||
-        !/^\d{1,8}(\.\d{1,2})?$/.test(unit.sizeSqm) ||
-        Number(unit.sizeSqm) <= 0
-      )
-    ) {
-      throw new BadRequestException(
-        'House rental spaces require bedrooms, bathrooms and a positive size in square metres',
-      );
+    if (input.type === PropertyType.HOUSE && (input.units?.length ?? 0) > 1) {
+      throw new BadRequestException('A house can only have one Main Residence rental space');
     }
+    input.units?.forEach((unit) => assertHouseUnitDetails(input.type, unit));
     if (input.propertyOwnerId) {
       const owner = await this.prisma.propertyOwner.findFirst({
         where: { id: input.propertyOwnerId, organisationId },
@@ -1086,12 +1091,24 @@ export class LandlordService {
         id: propertyId,
         ...propertyScopeWhere(organisationId, role, userId),
       },
-      select: { id: true },
+      select: { id: true, type: true },
     });
     if (!property) throw new NotFoundException('Property was not found in this organisation');
+    assertHouseUnitDetails(property.type, input);
 
     try {
       const unit = await this.prisma.$transaction(async (transaction) => {
+        if (property.type === PropertyType.HOUSE) {
+          const existingUnit = await transaction.unit.findFirst({
+            where: { propertyId, status: { not: UnitStatus.ARCHIVED } },
+            select: { id: true },
+          });
+          if (existingUnit) {
+            throw new ConflictException(
+              'A house can only have one active Main Residence unit',
+            );
+          }
+        }
         await assertWholeFrancsIfRwf(
           transaction,
           organisationId,
@@ -1164,12 +1181,27 @@ export class LandlordService {
         id: propertyId,
         ...propertyScopeWhere(organisationId, role, userId),
       },
-      select: { id: true },
+      select: { id: true, type: true },
     });
     if (!property) throw new NotFoundException('Property was not found in this organisation');
+    if (property.type === PropertyType.HOUSE && input.units.length > 1) {
+      throw new BadRequestException('A house can only have one Main Residence rental space');
+    }
+    input.units.forEach((unit) => assertHouseUnitDetails(property.type, unit));
 
     try {
       const units = await this.prisma.$transaction(async (transaction) => {
+        if (property.type === PropertyType.HOUSE) {
+          const existingUnit = await transaction.unit.findFirst({
+            where: { propertyId, status: { not: UnitStatus.ARCHIVED } },
+            select: { id: true },
+          });
+          if (existingUnit) {
+            throw new ConflictException(
+              'A house can only have one active Main Residence unit',
+            );
+          }
+        }
         await assertWholeFrancsIfRwf(
           transaction,
           organisationId,

@@ -1940,6 +1940,52 @@ describe('LandlordService property photos', () => {
     );
   });
 
+  it('does not allow a second active unit on a house', async () => {
+    const transaction = {
+      unit: {
+        findFirst: vi.fn().mockResolvedValue({ id: 'existing-unit' }),
+        create: vi.fn(),
+      },
+    };
+    const prisma = {
+      property: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'property-1',
+          type: PropertyType.HOUSE,
+        }),
+      },
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new LandlordService(
+      prisma as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await expect(
+      service.createUnits(
+        'organisation-1',
+        'owner-1',
+        MembershipRole.OWNER,
+        'property-1',
+        {
+          units: [{
+            unitNumber: 'Main Residence',
+            rentAmount: '150000',
+            depositAmount: '150000',
+            bedrooms: 3,
+            bathrooms: 2,
+            sizeSqm: '120',
+          }],
+        },
+      ),
+    ).rejects.toThrow('A house can only have one active Main Residence unit');
+    expect(transaction.unit.create).not.toHaveBeenCalled();
+  });
+
   it('links only an uploaded image from the same organisation to a property', async () => {
     const transaction = {
       storedFile: {

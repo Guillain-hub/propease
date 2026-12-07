@@ -252,7 +252,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
       credentials: "include",
     });
     if (refreshed.ok) response = await send();
-    else if (typeof window !== "undefined") window.location.assign("/tenant-login?sessionExpired=1");
+    else if (typeof window !== "undefined") window.location.assign("/login?flow=tenant&sessionExpired=1");
   }
   if (!response.ok) {
     const body = await response.json().catch(() => undefined) as
@@ -555,6 +555,12 @@ export function TenantPortal() {
   const nextCharge = openCharges
     .filter((charge) => charge.dueDate >= today)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
+  const overdueCharges = openCharges.filter((charge) => charge.dueDate < today);
+  const openPeriods = [...new Set(openCharges.map((charge) => charge.period))].sort();
+  const outstandingSummary =
+    openPeriods.length > 1
+      ? `${amount(outstandingBalance, currency)} is outstanding across ${openPeriods.length} months, starting ${rentPeriodLabel(openPeriods[0])}.`
+      : `${amount(outstandingBalance, currency)} is ${overdueCharges.length > 0 ? "overdue" : "outstanding"} for ${rentPeriodLabel(openPeriods[0] ?? currentPeriod)}.`;
   const nextDueDate = lease
     ? nextMonthlyPaymentDate(lease.startDate, new Date(), lease.dueDay)
     : nextCharge?.dueDate ?? null;
@@ -886,7 +892,7 @@ export function TenantPortal() {
       setError(requestError instanceof Error ? requestError.message : "Could not sign out.");
     } finally {
       setBusy(false);
-      router.replace("/tenant-login");
+      router.replace("/login?flow=tenant");
     }
   }
 
@@ -1045,7 +1051,7 @@ export function TenantPortal() {
         });
         if (refreshed.ok) response = await send();
         else {
-          window.location.assign("/tenant-login?sessionExpired=1");
+          window.location.assign("/login?flow=tenant&sessionExpired=1");
           return;
         }
       }
@@ -1135,7 +1141,7 @@ export function TenantPortal() {
           <button type="button" className="tenant-portal-primary" onClick={() => void refresh()}>
             Try again
           </button>
-          <button type="button" className="tenant-portal-text-button" onClick={() => router.replace("/tenant-login")}>
+          <button type="button" className="tenant-portal-text-button" onClick={() => router.replace("/login?flow=tenant")}>
             Return to sign in
           </button>
         </div>
@@ -1151,7 +1157,7 @@ export function TenantPortal() {
           <span className="tenant-portal-eyebrow">PROPEASE TENANT PORTAL</span>
           <h1>No rental is linked yet</h1>
           <p>Your tenant account is active, but there is no tenancy connected to it. Contact your property manager for help.</p>
-          <button type="button" className="tenant-portal-primary" onClick={() => router.replace("/tenant-login")}>
+          <button type="button" className="tenant-portal-primary" onClick={() => router.replace("/login?flow=tenant")}>
             Sign out
           </button>
         </div>
@@ -1243,7 +1249,11 @@ export function TenantPortal() {
             onClick={() => setWorkspaceTab("rent")}
           >
             Rent &amp; Payments
-            {outstandingBalance > 0 && <span className="tenant-portal-due-count">Due {dateLabel(nextDueDate)}</span>}
+            {outstandingBalance > 0 && (
+              <span className={`tenant-portal-due-count${overdueCharges.length > 0 ? " is-overdue" : ""}`}>
+                {overdueCharges.length > 0 ? "Overdue" : `Due ${dateLabel(nextDueDate)}`}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -1389,7 +1399,7 @@ export function TenantPortal() {
                   {awaitingSignOff.length > 0 ? <ClipboardCheck size={19} /> : <Banknote size={19} />}
                 </span>
                 <div>
-                  <span className="tenant-portal-overline">NEXT STEP REQUIRED</span>
+                  <span className="tenant-portal-overline">Next step</span>
                   <strong>
                     {awaitingSignOff.length > 0
                       ? `Review & Sign Your ${inspectionTypeLabel(awaitingSignOff[0].type)} (${inspectionCodes.get(awaitingSignOff[0].id) ?? "Inspection"})`
@@ -1398,7 +1408,7 @@ export function TenantPortal() {
                   <p>
                     {awaitingSignOff.length > 0
                       ? "Your property manager completed the walkthrough. Confirm the room conditions in one step."
-                      : `${amount(outstandingBalance, currency)} is outstanding for ${rentPeriodLabel(nextCharge?.period ?? currentPeriod)}.`}
+                      : outstandingSummary}
                   </p>
                 </div>
                 <button
@@ -1418,9 +1428,9 @@ export function TenantPortal() {
               <article className="tenant-portal-home-card">
                 <div className="tenant-portal-home-card-heading">
                   <span className="tenant-portal-home-card-icon"><Building2 size={15} /></span>
-                  <span className="tenant-portal-overline">NEXT RENT</span>
-                  <span className={`tenant-portal-summary-pill ${outstandingBalance > 0 ? "is-due" : "is-good"}`}>
-                    {outstandingBalance > 0 ? `Due ${dateLabel(nextDueDate)}` : currentCharge?.status === "PAID" ? "Paid" : "On track"}
+                  <span className="tenant-portal-overline">Next rent</span>
+                  <span className={`tenant-portal-summary-pill ${overdueCharges.length > 0 ? "is-overdue" : outstandingBalance > 0 ? "is-due" : "is-good"}`}>
+                    {overdueCharges.length > 0 ? "Overdue" : outstandingBalance > 0 ? `Due ${dateLabel(nextDueDate)}` : currentCharge?.status === "PAID" ? "Paid" : "On track"}
                   </span>
                 </div>
                 <strong className="tenant-portal-home-card-value tabular-nums">{amount(lease?.rentAmount ?? tenancy.unit?.rentAmount, currency)}</strong>
@@ -1433,7 +1443,7 @@ export function TenantPortal() {
               <article className="tenant-portal-home-card">
                 <div className="tenant-portal-home-card-heading">
                   <span className="tenant-portal-home-card-icon"><ClipboardCheck size={15} /></span>
-                  <span className="tenant-portal-overline">INSPECTION</span>
+                  <span className="tenant-portal-overline">Inspection</span>
                   <span className={`tenant-portal-summary-pill ${awaitingSignOff.length > 0 ? "is-due" : "is-good"}`}>
                     {awaitingSignOff.length > 0 ? `${awaitingSignOff.length} Pending` : upcomingInspections.length > 0 ? `${upcomingInspections.length} Upcoming` : "Clear"}
                   </span>
@@ -1461,7 +1471,7 @@ export function TenantPortal() {
               <article className="tenant-portal-home-card">
                 <div className="tenant-portal-home-card-heading">
                   <span className="tenant-portal-home-card-icon"><Wrench size={15} /></span>
-                  <span className="tenant-portal-overline">MAINTENANCE</span>
+                  <span className="tenant-portal-overline">Maintenance</span>
                   <span className="tenant-portal-summary-pill is-good">{activeRequests.length} Active</span>
                 </div>
                 <strong className="tenant-portal-home-card-value">
@@ -1480,7 +1490,7 @@ export function TenantPortal() {
               <article className="tenant-portal-home-card">
                 <div className="tenant-portal-home-card-heading">
                   <span className="tenant-portal-home-card-icon"><FileText size={15} /></span>
-                  <span className="tenant-portal-overline">ACTIVE LEASE</span>
+                  <span className="tenant-portal-overline">Active lease</span>
                   <span className="tenant-portal-summary-pill is-good">{lease ? statusLabel(lease.status) : "Unavailable"}</span>
                 </div>
                 <strong className="tenant-portal-home-card-value">

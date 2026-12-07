@@ -86,46 +86,29 @@ function validateAgreementFields(
   if (!fields) return;
   const required: Array<keyof LeaseAgreementFieldsInput> = [
     'landlordName',
-    'landlordId',
-    'landlordIdPlace',
-    'landlordTel',
     'tenantId',
     'tenantIdPlace',
     'currency',
     'renewalNoticeDays',
-    'holdoverNoticeDays',
     'paymentMethod',
     'advancePaid',
-    'lateFeeEnabled',
-    'depositPaid',
     'depositReturnDays',
     'utilities',
     'inspectionNoticeHours',
     'subletAllowed',
     'tenantExitNoticeDays',
-    'breachFixDays',
-    'rentFixedMonths',
     'increaseNoticeDays',
+    'renewalIncreasePercent',
+    'earlyExitPenalty',
+    'witnessRequired',
   ];
   const missing = required.filter((key) => fields[key] === undefined || fields[key] === '');
   const tenantPhoneMissing = !tenantPhone?.trim();
   if (fields.paymentMethod !== 'CASH' && !fields.paymentAccount?.trim()) {
     missing.push('paymentAccount');
   }
-  if (
-    fields.advancePaid &&
-    (!fields.advanceAmount || !fields.advanceStart || !fields.advanceEnd)
-  ) {
+  if (fields.advancePaid && !fields.advanceAmount) {
     missing.push('advanceAmount');
-  }
-  if (
-    fields.lateFeeEnabled &&
-    (!fields.lateDays || !fields.lateFee || !fields.lateNoticeDays)
-  ) {
-    missing.push('lateFee');
-  }
-  if (fields.depositPaid && !fields.depositPaidDate) {
-    missing.push('depositPaidDate');
   }
   if (fields.utilities) {
     for (const key of [
@@ -134,7 +117,6 @@ function validateAgreementFields(
       'garbage',
       'security',
       'internet',
-      'serviceCharges',
     ] as const) {
       if (!fields.utilities[key]) missing.push('utilities');
     }
@@ -142,32 +124,6 @@ function validateAgreementFields(
   if (missing.length || tenantPhoneMissing) {
     throw new BadRequestException(
       'Complete all required lease agreement fields before generating or sending the agreement',
-    );
-  }
-  const utilityPayers = [
-    fields.utilities!.water,
-    fields.utilities!.garbage,
-    fields.utilities!.electricity,
-    fields.utilities!.security,
-    fields.utilities!.internet,
-    fields.utilities!.serviceCharges,
-  ];
-  if (
-    !utilityPayers.every((payer) => payer === utilityPayers[0]) ||
-    !['LANDLORD', 'TENANT'].includes(utilityPayers[0] ?? '')
-  ) {
-    throw new BadRequestException(
-      'Choose Landlord or Tenant once to cover all utilities and service charges',
-    );
-  }
-  if (
-    fields.advancePaid &&
-    fields.advanceStart &&
-    fields.advanceEnd &&
-    asDate(fields.advanceEnd) < asDate(fields.advanceStart)
-  ) {
-    throw new BadRequestException(
-      'Advance payment end date cannot be before its start date',
     );
   }
 }
@@ -283,18 +239,33 @@ function snapshotSections(
   };
   const utilityNames: Record<string, string> = {
     water: 'Water',
-    garbage: 'Garbage',
+    garbage: 'Garbage collection',
     electricity: 'Electricity',
     security: 'Security',
     internet: 'Internet',
+    cookingGas: 'Cooking gas',
     serviceCharges: 'Service charges',
   };
   const utilityTerms = Object.entries(utilityNames)
-    .filter(([key]) => utilities[key] !== 'NOT_APPLICABLE')
+    .filter(([key]) => ['LANDLORD', 'TENANT'].includes(String(utilities[key])))
     .map(
       ([key, label]) =>
         `${label}: ${payerNames[String(utilities[key])] ?? 'Not specified'}`,
     );
+  const customUtilityTerms = Array.isArray(fields.customUtilities)
+    ? fields.customUtilities
+        .filter(
+          (utility): utility is Record<string, unknown> =>
+            utility !== null && typeof utility === 'object',
+        )
+        .map((utility) => {
+          const name =
+            typeof utility.name === 'string' ? utility.name : 'Utility';
+          const payer =
+            typeof utility.payer === 'string' ? utility.payer : '';
+          return `${name}: ${payerNames[payer] ?? 'Not specified'}`;
+        })
+    : [];
   const leaseMonths = termMonths(lease.startDate, lease.endDate);
   const rentAmount = Number(lease.rentAmount);
   const advanceAmount = Number(fields.advanceAmount);
@@ -302,12 +273,7 @@ function snapshotSections(
     rentAmount > 0 && advanceAmount > 0
       ? (advanceAmount / rentAmount).toFixed(2)
       : '0';
-  const depositAmount = Number(lease.depositAmount);
   const agreementDepositPaid = agreementDepositWasPaid(fields);
-  const depositMonths =
-    rentAmount > 0 && depositAmount > 0
-      ? (depositAmount / rentAmount).toFixed(2)
-      : '0';
   const paymentLabels: Record<string, string> = {
     BANK_TRANSFER: 'bank transfer',
     MOBILE_MONEY: 'mobile money',
@@ -348,96 +314,83 @@ function snapshotSections(
       ].join('\n'),
     },
     {
-      heading: '1. Term of lease',
+      heading: 'ARTICLE 1 — Fixed lease term',
       body: [
         `This Agreement runs from ${startDate} to ${endDate} (${leaseMonths} months).`,
-        `To renew, the Tenant must notify the Landlord in writing at least ${value('renewalNoticeDays', '30')} days before the end date, and both parties must agree in writing.`,
-        `If the Tenant stays on without a renewal, the tenancy continues month to month and either party may end it with ${value('holdoverNoticeDays', '30')} days' written notice.`,
+        'The rent is fixed for the full agreed term unless both parties agree to a written amendment.',
       ].join('\n\n'),
     },
     {
-      heading: '2. Rent',
+      heading: 'ARTICLE 2 — Rent, deposit and move-in payment',
       body: [
-        `2.1 Monthly rent is ${money('rentAmount', String(lease.rentAmount ?? 0))}, due on or before the ${String(lease.dueDay ?? '—')} day of each month, payable by ${paymentLabels[String(fields.paymentMethod)] ?? 'the agreed method'}${fields.paymentMethod !== 'CASH' && fields.paymentAccount ? ` to ${String(fields.paymentAccount)}` : ''}.`,
+        `Monthly rent is ${money('rentAmount', String(lease.rentAmount ?? 0))}, due on or before the ${String(lease.dueDay ?? '—')} day of each month, payable ${String(lease.paymentFrequency ?? 'monthly').toLowerCase()} by ${paymentLabels[String(fields.paymentMethod)] ?? 'the agreed method'}${fields.paymentBankName ? ` via ${String(fields.paymentBankName)}` : ''}${fields.paymentMethod !== 'CASH' && fields.paymentAccount ? ` to ${String(fields.paymentAccount)}` : ''}.`,
         fields.advancePaid === true
-          ? `2.2 The Tenant has paid ${money('advanceAmount')} in advance, equal to ${advanceMonths} month(s) of rent and covering the period from ${value('advanceStart', '—')} to ${value('advanceEnd', '—')}, in addition to the security deposit in clause 3. The Landlord acknowledges receipt by signing this Agreement.`
+          ? `Advance rent of ${money('advanceAmount')} covers ${advanceMonths} month(s) of rent, in addition to the security deposit.`
           : '',
-        fields.lateFeeEnabled === true
-          ? `2.3 If rent is more than ${value('lateDays', '—')} days late, the Landlord may charge a late fee of ${money('lateFee')} and give written notice to pay within ${value('lateNoticeDays', '—')} days.`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    },
-    {
-      heading: '3. Security deposit',
-      body: [
         agreementDepositPaid
-          ? `3.1 The Tenant has paid a deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} (${depositMonths} month(s) of rent) on ${value('depositPaidDate', '—')}. The Landlord acknowledges receipt by signing this Agreement.`
-          : `3.1 The Tenant must pay a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} (${depositMonths} month(s) of rent) before taking possession. The Landlord will acknowledge receipt separately.`,
-        `3.2 The Landlord holds the deposit as security for unpaid rent, utilities and damage beyond normal wear and tear, and not as the last month's rent unless both agree in writing. Within ${value('depositReturnDays', '30')} days after the keys are returned, the Landlord returns the deposit with a written list of any deductions.`,
-        '3.3 At move-in, both parties record the property condition in writing (with photos if possible). The Tenant returns it in the same condition, apart from normal wear and tear.',
+          ? `The Tenant has paid a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} on ${value('depositPaidDate', '—')}.`
+          : `The Tenant must pay a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} before taking possession.`,
+        `The deposit is held as security for unpaid rent, utilities and damage beyond normal wear and tear. It is not the last month's rent unless both parties agree in writing. The Landlord returns it within ${value('depositReturnDays', '30')} days after the keys are returned, with a written list of any deductions.`,
       ].join('\n\n'),
     },
     {
-      heading: '4. Utilities and charges',
-      body: utilityTerms.length
-        ? utilityTerms.join('\n')
-        : 'No utility responsibility was specified.',
-    },
-    {
-      heading: '5. Maintenance and repairs',
+      heading: 'ARTICLE 3 — Designated banking details and payment proof',
       body: [
-        'The Tenant keeps the property clean, pays for minor upkeep, and pays for damage caused by the Tenant, occupants or guests. The Landlord handles major repairs not caused by the Tenant (roof, main plumbing, main wiring) within a reasonable time after written notice.',
-        `The Landlord may inspect the property with at least ${value('inspectionNoticeHours', '48')} hours' notice, at reasonable hours. In an emergency (such as fire, flooding or a gas leak) the Landlord may enter without prior notice.`,
-      ].join('\n\n'),
-    },
-    {
-      heading: '6. Use of property',
-      body: [
-        'The property is for residential use only, with no unlawful activity.',
-        fields.maxOccupants
-          ? `The maximum number of occupants is ${String(fields.maxOccupants)}.`
-          : '',
-        typeof fields.petsAllowed === 'boolean'
-          ? `Pets are ${fields.petsAllowed ? 'allowed' : 'not allowed'} under this Agreement.`
-          : '',
-        `The Tenant may ${fields.subletAllowed === true ? '' : 'not '}sublet or make structural changes without the Landlord's written consent, and shall respect neighbors and local rules.`,
+        `Bank/provider: ${value('paymentBankName', 'Not provided')}`,
+        `Account/MoMo number: ${value('paymentAccount', 'Not provided')}`,
+        `Account owner: ${value('paymentAccountOwner', 'Not provided')}`,
+        `Payment reference: ${value('paymentReference', 'Not provided')}`,
       ]
-        .filter(Boolean)
         .join('\n\n'),
     },
     {
-      heading: '7. Termination',
+      heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
       body: [
-        `7.1 The Tenant may end this Agreement before the end date by giving at least ${value('tenantExitNoticeDays', '30')} days' written notice. Early exit penalty: ${fields.earlyExitPenalty ? money('earlyExitPenalty') : 'none'}.`,
-        `7.2 The Landlord may end this Agreement before the end date only for serious reasons, such as non-payment of rent after the notice period in clause 2.3, or a material breach of this Agreement that the Tenant fails to fix within ${value('breachFixDays', '14')} days of written notice, or as otherwise permitted by law. Notice must be in writing.`,
-        '7.3 The Tenant shall vacate and return all keys on the termination date. Neither party may force the other out of, or lock the other out of, the property outside the legal process.',
+        ...(utilityTerms.length || customUtilityTerms.length
+          ? [...utilityTerms, ...customUtilityTerms]
+          : ['No utility responsibility was specified.']),
+        `Maximum occupants: ${value('maxOccupants', 'Not specified')}.`,
+        typeof fields.petsAllowed === 'boolean'
+          ? `Pets are ${fields.petsAllowed ? 'allowed' : 'not allowed'}.`
+          : 'Pets: Not specified.',
+        fields.subletAllowed === true
+          ? "Subletting is allowed subject to the Landlord's written consent."
+          : 'Subletting is not allowed.',
+        `The Landlord may inspect the property with at least ${value('inspectionNoticeHours', '48')} hours' notice, at reasonable hours. The Tenant keeps the property clean and is responsible for damage beyond normal wear and tear.`,
       ].join('\n\n'),
     },
     {
-      heading: '8. Rent adjustment',
-      body: `Rent is fixed for the first ${value('rentFixedMonths', String(leaseMonths))} months. After that, the Landlord may raise it only with ${value('increaseNoticeDays', '60')} days' written notice. If the Tenant declines, the Tenant may end the Agreement with ${value('tenantExitNoticeDays', '30')} days' written notice.`,
-    },
-    {
-      heading: '9. Disputes and notices',
-      body: 'The parties first try to settle disputes by discussion, then mediation, before going to court. Notices must be in writing and sent to the contacts above.',
-    },
-    {
-      heading: '10. Governing law and entire agreement',
-      body: 'This Agreement is governed by the laws of the Republic of Rwanda. It is the full agreement between the parties; changes must be in writing and signed by both parties.',
-    },
-    {
-      heading: '11. Signatures',
+      heading: 'ARTICLE 5 — Renewal and early termination',
       body: [
+        `To renew, the Tenant must notify the Landlord in writing at least ${value('renewalNoticeDays', '30')} days before expiry. Any renewal rent increase must be agreed in writing; the planned increase is ${value('renewalIncreasePercent', '0')}%.`,
+        `A rent increase requires ${value('increaseNoticeDays', '60')} days' written notice.`,
+        `The Tenant may end this Agreement early with at least ${value('tenantExitNoticeDays', '30')} days' written notice. The early-exit penalty is ${value('earlyExitPenalty', '0')}% of remaining rent.`,
+        'Notices must be in writing. The parties should first try to resolve disputes through discussion or mediation before using the legal process.',
+      ].join('\n\n'),
+    },
+    {
+      heading: 'ARTICLE 6 — Move-in inspection report and special conditions',
+      body: [
+        'At move-in, both parties record the property condition in writing, with photographs where practical. The Tenant returns it in the same condition, apart from normal wear and tear.',
+        value('specialConditions', additionalTerms || 'No additional conditions were specified.'),
+      ]
+        .join('\n\n'),
+    },
+    {
+      heading: 'ARTICLE 7 — Execution and electronic signatures',
+      body: [
+        'This Agreement is governed by the laws of the Republic of Rwanda. It is the full agreement between the parties; changes must be in writing and signed by both parties.',
         'By signing below, both parties agree to the terms of this Agreement.',
         `Landlord: ${value('landlordName', 'Not provided')} — Signature: ______________________________`,
         'Date: ____________________',
         `Tenant: ${String(tenant.legalName ?? 'Not provided')} — Signature: ${signature ? signature.name : '______________________________'}`,
         `Date: ${signature ? signature.signedAt.toISOString().slice(0, 10) : '____________________'}`,
-        fields.witnessRequired === true
-          ? 'Witness name: ______________________________   Signature: ______________________________   Date: ____________________'
-          : '',
+        ...(fields.witnessRequired === true
+          ? [
+              'Witness 1: __________________________ Signature: __________________________ Date: __________',
+              'Witness 2: __________________________ Signature: __________________________ Date: __________',
+            ]
+          : []),
         signature
           ? 'Tenant signature captured electronically through PropEase after affirmative consent.'
           : '',
@@ -445,9 +398,6 @@ function snapshotSections(
         .filter(Boolean)
         .join('\n'),
     },
-    ...(additionalTerms
-      ? [{ heading: 'Special conditions', body: additionalTerms }]
-      : []),
     {
       heading: 'Legal review notice',
       body: 'This agreement is a draft template for review. Have a qualified Rwandan lawyer or notary review and approve the wording and signing process before relying on it. PropEase does not provide legal advice or guarantee the enforceability of an electronic signature.',
@@ -476,7 +426,6 @@ export class TenantLeaseOnboardingService {
   ) {
     assertCanManage(role);
     validateAgreementFields(input.lease.agreement, input.tenant.phone);
-    await this.assertAgreementCurrency(organisationId, input.lease.agreement);
     const moveInDate = asDate(input.moveInDate);
     const moveOutDate = input.moveOutDate ? asDate(input.moveOutDate) : null;
     const startDate = asDate(input.lease.startDate);
@@ -1009,7 +958,6 @@ export class TenantLeaseOnboardingService {
   ): Promise<Buffer> {
     assertCanManage(role);
     validateAgreementFields(input.lease.agreement, input.tenant.phone);
-    await this.assertAgreementCurrency(organisationId, input.lease.agreement);
     const property = await this.prisma.property.findFirst({
       where: {
         id: input.propertyId,
@@ -1529,7 +1477,6 @@ export class TenantLeaseOnboardingService {
     input: ResendTenantLeaseOnboardingInput,
   ) {
     assertCanManage(role);
-    await this.assertAgreementCurrency(organisationId, input.lease?.agreement);
     const token = createReviewToken();
     const expiresAt = new Date(Date.now() + tokenLifetimeMs);
     const updated = await this.prisma.$transaction(

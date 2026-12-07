@@ -3,6 +3,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   IsDateString,
   IsBoolean,
+  IsArray,
   IsEmail,
   IsEnum,
   IsInt,
@@ -47,6 +48,21 @@ export class TenantLeaseUtilityPayersInput {
   @IsOptional()
   @IsIn(utilityPayers)
   serviceCharges?: string;
+
+  @IsOptional()
+  @IsIn(utilityPayers)
+  cookingGas?: string;
+}
+
+export class TenantLeaseCustomUtilityInput {
+  @IsString() @MinLength(2) @MaxLength(80)
+  name!: string;
+
+  @IsIn(['Droplets', 'Flame', 'ShieldCheck', 'Sparkles', 'Trash2', 'Wifi', 'Zap'])
+  icon!: string;
+
+  @IsIn(utilityPayers)
+  payer!: string;
 }
 
 export class LeaseAgreementFieldsInput {
@@ -58,6 +74,8 @@ export class LeaseAgreementFieldsInput {
   landlordIdPlace?: string;
   @IsOptional() @IsString() @MinLength(3) @MaxLength(32)
   landlordTel?: string;
+  @IsOptional() @IsEmail() @MaxLength(320)
+  landlordApprovalEmail?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(180)
   tenantId?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(120)
@@ -66,12 +84,20 @@ export class LeaseAgreementFieldsInput {
   currency?: string;
   @IsOptional() @IsInt() @Min(1) @Max(365)
   renewalNoticeDays?: number;
+  @IsOptional() @IsInt() @Min(0) @Max(100)
+  renewalIncreasePercent?: number;
   @IsOptional() @IsInt() @Min(1) @Max(365)
   holdoverNoticeDays?: number;
   @IsOptional() @IsIn(['BANK_TRANSFER', 'MOBILE_MONEY', 'CASH'])
   paymentMethod?: string;
   @IsOptional() @IsString() @MaxLength(180)
+  paymentBankName?: string;
+  @IsOptional() @IsString() @MaxLength(180)
   paymentAccount?: string;
+  @IsOptional() @IsString() @MaxLength(180)
+  paymentAccountOwner?: string;
+  @IsOptional() @IsString() @MaxLength(180)
+  paymentReference?: string;
   @IsOptional() @IsBoolean()
   advancePaid?: boolean;
   @IsOptional() @Matches(moneyPattern)
@@ -96,6 +122,9 @@ export class LeaseAgreementFieldsInput {
   depositReturnDays?: number;
   @IsOptional() @ValidateNested() @Type(() => TenantLeaseUtilityPayersInput)
   utilities?: TenantLeaseUtilityPayersInput;
+  @IsOptional() @IsArray() @ValidateNested({ each: true })
+  @Type(() => TenantLeaseCustomUtilityInput)
+  customUtilities?: TenantLeaseCustomUtilityInput[];
   @IsOptional() @IsInt() @Min(1) @Max(720)
   inspectionNoticeHours?: number;
   @IsOptional() @IsInt() @Min(1) @Max(100)
@@ -172,7 +201,7 @@ export class TenantLeaseOfferTermsInput {
   @Transform(({ value }) =>
     typeof value === 'string' ? value.trim().toUpperCase() : value,
   )
-  @IsIn(['MONTHLY'])
+  @IsIn(['MONTHLY', 'QUARTERLY', 'SEMI_ANNUALLY', 'ANNUALLY'])
   paymentFrequency!: string;
 
   @IsOptional()
@@ -300,7 +329,7 @@ export class TenantLeaseOfferUpdateTermsInput {
   @Transform(({ value }) =>
     typeof value === 'string' ? value.trim().toUpperCase() : value,
   )
-  @IsIn(['MONTHLY'])
+  @IsIn(['MONTHLY', 'QUARTERLY', 'SEMI_ANNUALLY', 'ANNUALLY'])
   paymentFrequency?: string;
 
   @IsOptional()

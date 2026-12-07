@@ -9,6 +9,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import {
+  AccountRole,
   AuthProvider,
   EmailLoginCodePurpose,
   MembershipRole,
@@ -34,6 +35,7 @@ import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import type { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import type { GoogleAuthStartDto } from './dto/google-auth-start.dto.js';
+import type { CompleteOnboardingDto } from './dto/complete-onboarding.dto.js';
 import type { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { ensureTrialSubscription } from '../landlord/trial-subscription.js';
 
@@ -54,6 +56,8 @@ export interface AuthenticatedUser {
   id: string;
   name: string;
   email: string;
+  role?: AccountRole | null;
+  onboardingCompleted?: boolean;
 }
 
 export interface AuthTokens {
@@ -71,9 +75,13 @@ export interface AuthAccountProfile extends AuthenticatedUser {
     organisationId: string;
     organisationName: string;
     organisationType: OrganisationType;
+    organisationCountry: string;
+    organisationCurrency: string;
     role: MembershipRole;
   }>;
   hasTenantAccess: boolean;
+  role: AccountRole | null;
+  onboardingCompleted: boolean;
 }
 
 export interface PendingGoogleLink {
@@ -169,12 +177,6 @@ export class AuthService {
         'This invitation link is invalid or expired',
       );
     }
-    if (
-      !invitation &&
-      (!input.organisationName?.trim() || !input.organisationType)
-    ) {
-      throw new BadRequestException('Organisation details are required');
-    }
     const passwordHash = await bcrypt.hash(input.password, 12);
 
     try {
@@ -199,6 +201,12 @@ export class AuthService {
             name: input.name.trim(),
             email,
             passwordHash,
+            role: invitation
+              ? invitation.role === MembershipRole.MANAGER
+                ? AccountRole.MANAGER
+                : AccountRole.LANDLORD
+              : null,
+            onboardingCompleted: Boolean(invitation),
             ...(googleIdentity ? { emailVerifiedAt: new Date() } : {}),
           },
         });
@@ -237,23 +245,6 @@ export class AuthService {
           });
           return createdUser;
         }
-        const organisation = await transaction.organisation.create({
-          data: {
-            name: input.organisationName!.trim(),
-            type: input.organisationType!,
-            ownerUserId: createdUser.id,
-            members: {
-              create: {
-                userId: createdUser.id,
-                role: MembershipRole.OWNER,
-                status: MembershipStatus.ACTIVE,
-                joinedAt: new Date(),
-              },
-            },
-          },
-          select: { id: true },
-        });
-        await ensureTrialSubscription(transaction, organisation.id);
         return createdUser;
       });
 
@@ -619,15 +610,6 @@ export class AuthService {
   async createGoogleAuthorizationUrl(
     input: GoogleAuthStartDto,
   ): Promise<{ authorizationUrl: string; stateCookie: string }> {
-    if (
-      input.flow === 'register' &&
-      !input.invitationToken &&
-      (!input.organisationName?.trim() || !input.organisationType)
-    ) {
-      throw new BadRequestException(
-        'Organisation details are required to create a new workspace',
-      );
-    }
 
     const client = this.createGoogleClient();
     const state = randomBytes(32).toString('base64url');
@@ -838,11 +820,7 @@ export class AuthService {
         password,
         ...(oauthState.invitationToken
           ? { invitationToken: oauthState.invitationToken }
-          : {
-              organisationName: oauthState.organisationName,
-              organisationType:
-                oauthState.organisationType ?? OrganisationType.LANDLORD,
-            }),
+          : {}),
       },
       { subject: payload.sub, email },
     );
@@ -1097,7 +1075,14 @@ export class AuthService {
     try {
       const user = await this.prisma.$transaction(async (transaction) => {
         const createdUser = await transaction.user.create({
-          data: { name, email, passwordHash, emailVerifiedAt: new Date() },
+          data: {
+            name,
+            email,
+            passwordHash,
+            emailVerifiedAt: new Date(),
+            role: AccountRole.TENANT,
+            onboardingCompleted: true,
+          },
         });
         await this.upsertAuthProvider(transaction, {
           userId: createdUser.id,
@@ -1160,7 +1145,13 @@ export class AuthService {
     }
 
     const tenant = tenants[0];
-    if (tenant.userId === userId) return;
+    if (tenant.userId === userId) {
+      await transaction.user.update({
+        where: { id: userId },
+        data: { role: AccountRole.TENANT, onboardingCompleted: true },
+      });
+      return;
+    }
     if (tenant.userId) {
       throw new UnauthorizedException(
         'This tenant profile is linked to another account. Ask your property manager for help.',
@@ -1186,6 +1177,10 @@ export class AuthService {
         'This tenant profile was linked to another account',
       );
     }
+    await transaction.user.update({
+      where: { id: userId },
+      data: { role: AccountRole.TENANT, onboardingCompleted: true },
+    });
   }
 
   async requestPasswordReset(
@@ -1535,6 +1530,92 @@ export class AuthService {
     });
   }
 
+  async completeOnboarding(
+    userId: string,
+    input: CompleteOnboardingDto,
+  ): Promise<{ user: AuthAccountProfile }> {
+    const account = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, email: true, onboardingCompleted: true },
+    });
+    if (!account) throw new UnauthorizedException('Account is unavailable');
+    if (account.onboardingCompleted) {
+      return { user: await this.getUser(userId) };
+    }
+
+    if (input.accountType === 'landlord') {
+      if (!input.legalLandlordName || !input.idOrPassportNumber || !input.idPlaceOfIssue) {
+        throw new BadRequestException('Landlord identification details are required');
+      }
+    } else if (!input.organisationName) {
+      throw new BadRequestException('Organisation name is required');
+    }
+
+    await this.prisma.$transaction(async (transaction) => {
+      if (input.accountType === 'landlord') {
+        await transaction.user.update({
+          where: { id: userId },
+          data: {
+            name: input.fullName?.trim() || input.legalLandlordName?.trim() || account.name,
+            phone: input.telephone.trim(),
+            role: AccountRole.LANDLORD,
+            onboardingCompleted: true,
+          },
+        });
+      } else {
+        await transaction.user.update({
+          where: { id: userId },
+          data: {
+            phone: input.telephone.trim(),
+            role: AccountRole.LANDLORD,
+            onboardingCompleted: true,
+          },
+        });
+      }
+
+      const organisationName =
+        input.accountType === 'landlord'
+          ? input.legalLandlordName!.trim()
+          : input.organisationName!.trim();
+      const organisation = await transaction.organisation.create({
+        data: {
+          name: organisationName,
+          type: input.accountType === 'landlord'
+            ? OrganisationType.LANDLORD
+            : OrganisationType.PROPERTY_MANAGEMENT_COMPANY,
+          ownerUserId: userId,
+          country: input.country,
+          currency: input.currency,
+          landlordLegalName:
+            input.accountType === 'landlord'
+              ? input.legalLandlordName!.trim()
+              : null,
+          landlordId:
+            input.accountType === 'landlord'
+              ? input.idOrPassportNumber!.trim()
+              : null,
+          landlordIdPlace:
+            input.accountType === 'landlord'
+              ? input.idPlaceOfIssue!.trim()
+              : null,
+          landlordTel: input.telephone.trim(),
+          members: {
+            create: {
+              userId,
+              role: MembershipRole.OWNER,
+              status: MembershipStatus.ACTIVE,
+              joinedAt: new Date(),
+            },
+          },
+        },
+        select: { id: true },
+      });
+      await ensureTrialSubscription(transaction, organisation.id);
+    });
+
+    return { user: await this.getUser(userId) };
+  }
+
   async getUser(userId: string): Promise<AuthAccountProfile> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -1543,6 +1624,8 @@ export class AuthService {
         name: true,
         email: true,
         phone: true,
+        role: true,
+        onboardingCompleted: true,
         status: true,
         emailVerifiedAt: true,
         lastLoginAt: true,
@@ -1553,12 +1636,12 @@ export class AuthService {
             organisationId: true,
             role: true,
             organisation: {
-              select: { name: true, type: true },
+              select: { name: true, type: true, country: true, currency: true },
             },
           },
         },
         ownedOrganisations: {
-          select: { id: true, name: true, type: true },
+          select: { id: true, name: true, type: true, country: true, currency: true },
         },
         tenantProfile: {
           select: {
@@ -1582,6 +1665,8 @@ export class AuthService {
       organisationId: membership.organisationId,
       organisationName: membership.organisation.name,
       organisationType: membership.organisation.type,
+      organisationCountry: membership.organisation.country,
+      organisationCurrency: membership.organisation.currency,
       role: membership.role,
     }));
     for (const organisation of user.ownedOrganisations) {
@@ -1590,6 +1675,8 @@ export class AuthService {
           organisationId: organisation.id,
           organisationName: organisation.name,
           organisationType: organisation.type,
+          organisationCountry: organisation.country,
+          organisationCurrency: organisation.currency,
           role: MembershipRole.OWNER,
         });
       }
@@ -1600,6 +1687,8 @@ export class AuthService {
       name: user.name,
       email: user.email,
       phone: user.phone,
+      role: user.role,
+      onboardingCompleted: user.onboardingCompleted,
       emailVerifiedAt: user.emailVerifiedAt,
       lastLoginAt: user.lastLoginAt,
       providers: user.authProviders.map(({ provider }) => provider),
