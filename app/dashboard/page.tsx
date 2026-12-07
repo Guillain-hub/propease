@@ -28,20 +28,9 @@ import {
 import { useEffect, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { LandlordSectionWorkspace } from "@/components/landlord-section-workspace";
+import { useAuthenticatedUser, type AuthUser } from "@/components/auth-user-context";
 
-type User = {
-  id: string;
-  name: string;
-  email: string;
-  memberships?: Array<{
-    organisationId: string;
-    organisationName: string;
-    organisationType: "LANDLORD" | "PROPERTY_MANAGEMENT_COMPANY";
-    organisationCountry: string;
-    organisationCurrency: string;
-    role: string;
-  }>;
-};
+type User = AuthUser;
 type Organisation = {
   role: string;
   organisation: {
@@ -96,6 +85,7 @@ type OverviewData = {
   }>;
   monthlyCollections: Array<{ month: string; collected: string }>;
 };
+type ActivityData = Pick<OverviewData, "recentActivity">;
 type DashboardData = {
   user: User;
   organisation: Organisation["organisation"] | null;
@@ -110,7 +100,7 @@ type DashboardData = {
       };
     };
   } | null;
-  overview: OverviewData | null;
+  overview: ActivityData | null;
   invitations: Invitation[];
 };
 type ApiError = { message?: string | string[] };
@@ -142,29 +132,7 @@ type DashboardSection =
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
 ).replace(/\/+$/, "");
-const pendingLoginProfileKey = "propease:pending-login-profile";
 const inFlightJsonRequests = new Map<string, Promise<unknown>>();
-
-function takePendingLoginProfile(): { user: User } | null {
-  try {
-    const raw = window.sessionStorage.getItem(pendingLoginProfileKey);
-    window.sessionStorage.removeItem(pendingLoginProfileKey);
-    if (!raw) return null;
-    const cached = JSON.parse(raw) as { savedAt?: number; user?: User };
-    if (
-      typeof cached.savedAt !== "number" ||
-      Date.now() - cached.savedAt > 60_000 ||
-      !cached.user?.id ||
-      !cached.user.name ||
-      !cached.user.email
-    ) {
-      return null;
-    }
-    return { user: cached.user };
-  } catch {
-    return null;
-  }
-}
 
 const navigation: { label: DashboardSection; icon: LucideIcon }[] = [
   { label: "Properties", icon: Building2 },
@@ -261,6 +229,7 @@ function ActivityPopover({
 
 export default function DashboardPage() {
   const router = useRouter();
+  const authenticatedUser = useAuthenticatedUser();
   const params = useParams<{ propertyId?: string }>();
   const pathname = usePathname();
   const propertyPathMatch = pathname.match(/^\/dashboard\/properties\/([^/]+)$/);
@@ -302,30 +271,13 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let active = true;
-    const controller = new AbortController();
 
     async function loadDashboard() {
       try {
-        let currentUser = takePendingLoginProfile();
-        if (!currentUser) {
-          try {
-            currentUser = await requestJson<{ user: User }>("/auth/me");
-          } catch (requestError) {
-            if (controller.signal.aborted) return;
-            if (!isUnauthorized(requestError)) throw requestError;
-
-            const refreshResponse = await fetch(`${apiBaseUrl}/auth/refresh`, {
-              method: "POST",
-              credentials: "include",
-            });
-            if (!refreshResponse.ok) {
-              throw Object.assign(new Error("Your session has expired"), {
-                status: refreshResponse.status,
-              });
-            }
-            currentUser = await requestJson<{ user: User }>("/auth/me");
-          }
+        if (!authenticatedUser) {
+          throw new Error("We couldn't verify your account. Please sign in again.");
         }
+        const currentUser = { user: authenticatedUser };
 
         const profileMembership = currentUser.user.memberships?.[0];
         const membership: Organisation | null = profileMembership
@@ -344,14 +296,14 @@ export default function DashboardPage() {
         const role = membership?.role ?? "";
         const loadPortfolioOverview = ["OWNER", "ADMIN", "MANAGER"].includes(role);
         let propertiesRequest: Promise<{ properties: Property[] }> = Promise.resolve({ properties: [] });
-        let overviewRequest: Promise<OverviewData | null> = Promise.resolve(null);
+        let overviewRequest: Promise<ActivityData | null> = Promise.resolve(null);
         let subscriptionRequest: Promise<DashboardData["subscription"]> = Promise.resolve(null);
         if (organisation && loadPortfolioOverview) {
           propertiesRequest = requestJson<{ properties: Property[] }>(
             `/organisations/${organisation.id}/properties`,
           );
-          overviewRequest = requestJson<OverviewData>(
-            `/organisations/${organisation.id}/landlord`,
+          overviewRequest = requestJson<ActivityData>(
+            `/organisations/${organisation.id}/landlord/activity`,
           );
           if (["OWNER", "ADMIN"].includes(role)) {
             subscriptionRequest = requestJson<DashboardData["subscription"]>(
@@ -395,7 +347,7 @@ export default function DashboardPage() {
           );
         }
       } catch (requestError) {
-        if (!active || controller.signal.aborted) return;
+        if (!active) return;
 
         if (isUnauthorized(requestError)) {
           router.replace("/login");
@@ -417,9 +369,8 @@ export default function DashboardPage() {
     void loadDashboard();
     return () => {
       active = false;
-      controller.abort();
     };
-  }, [router, refreshKey]);
+  }, [authenticatedUser, router, refreshKey]);
 
   async function logOut() {
     setIsLoggingOut(true);

@@ -2,22 +2,21 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
-
-const API = process.env.NEXT_PUBLIC_API_URL ?? "/api/v1";
-const pendingLoginProfileKey = "propease:pending-login-profile";
+import { requestAuthProfile } from "@/components/auth-user-context";
 
 export default function AuthRedirectPage() {
   const router = useRouter();
 
   useEffect(() => {
+    let active = true;
+
     async function determineDestination() {
       const tenantEntry =
         new URLSearchParams(window.location.search).get("flow") === "tenant";
       try {
-        const meRes = await fetch(`${API}/auth/me`, {
-          credentials: "include",
-        });
-        if (!meRes.ok) {
+        const profileResponse = await requestAuthProfile("auth-redirect");
+        if (!active) return;
+        if (!profileResponse.ok) {
           router.replace(
             tenantEntry
               ? "/login?flow=tenant&sessionExpired=1"
@@ -26,8 +25,7 @@ export default function AuthRedirectPage() {
           return;
         }
 
-        const account = await meRes.json();
-        const user = account?.user;
+        const user = profileResponse.user;
         if (tenantEntry) {
           router.replace(
             user?.hasTenantAccess === true
@@ -49,32 +47,25 @@ export default function AuthRedirectPage() {
           user?.role === "MANAGER" ||
           (Array.isArray(user?.memberships) && user.memberships.length > 0)
         ) {
-          try {
-            window.sessionStorage.setItem(
-              pendingLoginProfileKey,
-              JSON.stringify({ user, savedAt: Date.now() }),
-            );
-          } catch {
-            // The dashboard falls back to loading the profile from the API.
-          }
           router.replace("/dashboard");
-          return;
-        }
-        if (user?.hasTenantAccess === true) {
-          router.replace("/tenant-portal");
           return;
         }
         router.replace("/login?noAccess=1");
       } catch {
-        router.replace(
-          tenantEntry
-            ? "/login?flow=tenant&sessionExpired=1"
-            : "/login?sessionExpired=1",
-        );
+        if (active) {
+          router.replace(
+            tenantEntry
+              ? "/login?flow=tenant&sessionExpired=1"
+              : "/login?sessionExpired=1",
+          );
+        }
       }
     }
 
     determineDestination();
+    return () => {
+      active = false;
+    };
   }, [router]);
 
   return (

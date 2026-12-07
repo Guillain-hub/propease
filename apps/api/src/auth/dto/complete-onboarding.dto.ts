@@ -1,5 +1,4 @@
 import {
-  IsEnum,
   IsIn,
   IsOptional,
   IsString,
@@ -10,7 +9,7 @@ import {
 } from 'class-validator';
 
 export class CompleteOnboardingDto {
-  @IsEnum(['landlord', 'company'])
+  @IsIn(['landlord', 'company'])
   accountType!: 'landlord' | 'company';
 
   @ValidateIf((input) => input.accountType === 'landlord')

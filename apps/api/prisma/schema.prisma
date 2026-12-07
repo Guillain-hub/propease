@@ -1193,6 +1193,7 @@ model AuthSession {
   tokenFamilyId    String    @map("token_family_id") @db.Uuid
   refreshTokenHash String    @unique @map("refresh_token_hash") @db.VarChar(255)
   expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
+  persistent       Boolean   @default(true)
   revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)

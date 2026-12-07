@@ -9,6 +9,8 @@ import { validate } from 'class-validator';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
+import { CompleteOnboardingDto } from './dto/complete-onboarding.dto.js';
+import { RegisterDto } from './dto/register.dto.js';
 import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { AuthService } from './auth.service.js';
 
@@ -95,6 +97,45 @@ describe('ChangePasswordDto', () => {
     await expect(validate(rejected)).resolves.toEqual(
       expect.arrayContaining([
         expect.objectContaining({ property: 'newPassword' }),
+      ]),
+    );
+  });
+});
+
+describe('Auth onboarding DTOs', () => {
+  it('accepts registration before organisation details are collected', async () => {
+    const input = Object.assign(new RegisterDto(), {
+      name: 'New landlord',
+      email: 'new@example.com',
+      password: 'a-secure-password',
+    });
+
+    await expect(validate(input)).resolves.toHaveLength(0);
+  });
+
+  it('requires company details and supported onboarding currencies', async () => {
+    const missingCompanyName = Object.assign(new CompleteOnboardingDto(), {
+      accountType: 'company',
+      telephone: '+250788123456',
+      country: 'RW',
+      currency: 'RWF',
+    });
+    const unsupportedCurrency = Object.assign(new CompleteOnboardingDto(), {
+      accountType: 'company',
+      organisationName: 'North Homes',
+      telephone: '+250788123456',
+      country: 'RW',
+      currency: 'CAD',
+    });
+
+    await expect(validate(missingCompanyName)).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ property: 'organisationName' }),
+      ]),
+    );
+    await expect(validate(unsupportedCurrency)).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ property: 'currency' }),
       ]),
     );
   });
@@ -358,6 +399,7 @@ describe('AuthService account profile', () => {
           id: 'user-1',
           name: 'Manager User',
           email: 'manager@example.com',
+          onboardingCompleted: true,
           status: 'ACTIVE',
           emailVerifiedAt,
           lastLoginAt,
@@ -403,6 +445,156 @@ describe('AuthService account profile', () => {
       ],
       hasTenantAccess: true,
     });
+  });
+});
+
+describe('AuthService account onboarding', () => {
+  it('creates a landlord workspace with the submitted identity details', async () => {
+    const profile = {
+      id: 'user-1',
+      name: 'Aline Landlord',
+      email: 'aline@example.com',
+      phone: '+250788123456',
+      onboardingCompleted: true,
+      status: 'ACTIVE',
+      emailVerifiedAt: null,
+      lastLoginAt: null,
+      authProviders: [{ provider: AuthProvider.EMAIL_PASSWORD }],
+      memberships: [
+        {
+          organisationId: 'organisation-1',
+          role: 'OWNER',
+          organisation: { name: 'Aline Landlord', type: 'LANDLORD' },
+        },
+      ],
+      ownedOrganisations: [],
+      tenantProfile: null,
+    };
+    const transaction = {
+      user: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi.fn(),
+      },
+      organisation: {
+        create: vi.fn().mockResolvedValue({ id: 'organisation-1' }),
+      },
+      plan: { findUnique: vi.fn().mockResolvedValue({ id: 'free-trial' }) },
+      subscription: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        createMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+    };
+    const prisma = {
+      user: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValueOnce({ ...profile, onboardingCompleted: false })
+          .mockResolvedValueOnce(profile),
+      },
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new AuthService(
+      prisma as unknown as PrismaService,
+      {} as JwtService,
+      {} as ConfigService,
+      {} as EmailService,
+    );
+
+    await expect(
+      service.completeOnboarding('user-1', {
+        accountType: 'landlord',
+        legalLandlordName: 'Aline Landlord',
+        idOrPassportNumber: 'ID-12345',
+        idPlaceOfIssue: 'Kigali, Rwanda',
+        telephone: '+250788123456',
+        country: 'RW',
+        currency: 'RWF',
+      }),
+    ).resolves.toMatchObject({ user: { onboardingCompleted: true } });
+
+    expect(transaction.user.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: 'user-1',
+          status: 'ACTIVE',
+          onboardingCompleted: false,
+        },
+        data: expect.objectContaining({
+          name: 'Aline Landlord',
+          phone: '+250788123456',
+          onboardingCompleted: true,
+        }),
+      }),
+    );
+    expect(transaction.organisation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          name: 'Aline Landlord',
+          type: 'LANDLORD',
+          country: 'RW',
+          currency: 'RWF',
+          landlordLegalName: 'Aline Landlord',
+          landlordId: 'ID-12345',
+          landlordIdPlace: 'Kigali, Rwanda',
+          landlordTel: '+250788123456',
+          members: {
+            create: expect.objectContaining({
+              userId: 'user-1',
+              role: 'OWNER',
+              status: 'ACTIVE',
+            }),
+          },
+        }),
+      }),
+    );
+    expect(transaction.subscription.createMany).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a concurrent onboarding completion before creating a second workspace', async () => {
+    const transaction = {
+      user: {
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+        findUnique: vi.fn().mockResolvedValue({
+          status: 'ACTIVE',
+          onboardingCompleted: true,
+        }),
+      },
+      organisation: { create: vi.fn() },
+    };
+    const prisma = {
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'user-1',
+          name: 'Aline Landlord',
+          email: 'aline@example.com',
+          onboardingCompleted: false,
+        }),
+      },
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new AuthService(
+      prisma as unknown as PrismaService,
+      {} as JwtService,
+      {} as ConfigService,
+      {} as EmailService,
+    );
+
+    await expect(
+      service.completeOnboarding('user-1', {
+        accountType: 'company',
+        organisationName: 'North Homes',
+        telephone: '+250788123456',
+        country: 'RW',
+        currency: 'RWF',
+      }),
+    ).rejects.toThrow('Onboarding has already been completed');
+    expect(transaction.organisation.create).not.toHaveBeenCalled();
   });
 });
 
@@ -774,6 +966,55 @@ describe('AuthService unified email code login', () => {
 });
 
 describe('AuthService invitation registration', () => {
+  it('creates new public accounts without a workspace until onboarding completes', async () => {
+    const createdUser = {
+      id: 'user-2',
+      name: 'New landlord',
+      email: 'new@example.com',
+    };
+    const transaction = {
+      user: {
+        create: vi.fn().mockResolvedValue(createdUser),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      userAuthProvider: {
+        upsert: vi.fn().mockResolvedValue({}),
+      },
+      authSession: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const prisma = {
+      $transaction: vi.fn(
+        async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new AuthService(
+      prisma as unknown as PrismaService,
+      { signAsync: vi.fn().mockResolvedValue('signed-token') } as unknown as JwtService,
+      {
+        getOrThrow: (key: string) => `${key}-test-secret`,
+      } as ConfigService,
+      {} as EmailService,
+    );
+
+    await service.register({
+      name: createdUser.name,
+      email: createdUser.email,
+      password: 'a-secure-password',
+    });
+
+    expect(transaction.user.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          email: createdUser.email,
+          onboardingCompleted: false,
+        }),
+      }),
+    );
+    expect(transaction.user.update).toHaveBeenCalledOnce();
+    expect(transaction.authSession.create).toHaveBeenCalledOnce();
+  });
+
   it('creates the invitee directly in the invited landlord workspace', async () => {
     const invitation = {
       id: 'invitation-1',

@@ -10,12 +10,17 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
   const isTenantMaintenance = pathname.startsWith("/tenant-maintenance");
   const isTenantPortal = pathname.startsWith("/tenant-portal");
   const isTenantLeaseReview = pathname.startsWith("/tenant-lease-review");
-  const isStandalone = isWorkspace || isTenantMaintenance || isTenantPortal || isTenantLeaseReview;
+  const isAuthFlow = pathname.startsWith("/onboarding");
+  const isStandalone =
+    isWorkspace ||
+    isTenantMaintenance ||
+    isTenantPortal ||
+    isTenantLeaseReview;
 
   return (
     <>
       {!isStandalone && <SiteHeader />}
-      <main className={isWorkspace ? "dashboard-site-main" : isTenantMaintenance ? "tenant-maintenance-site-main" : isTenantPortal ? "tenant-portal-site-main" : isTenantLeaseReview ? "tenant-lease-review-site-main" : "site-main"}>
+      <main className={isAuthFlow ? "auth-flow-site-main" : isWorkspace ? "dashboard-site-main" : isTenantMaintenance ? "tenant-maintenance-site-main" : isTenantPortal ? "tenant-portal-site-main" : isTenantLeaseReview ? "tenant-lease-review-site-main" : "site-main"}>
         {children}
       </main>
       {!isStandalone && <SiteFooter />}

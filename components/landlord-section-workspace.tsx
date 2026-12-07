@@ -1240,7 +1240,6 @@ export function LandlordSectionWorkspace({
           ["utilities", "utilityBills", "utilityBills"],
           ["maintenance", "requests", "requests"],
           ["notices", "notices", "notices"],
-          ["", "portfolio"],
           ...(canManagePropertyOwners
             ? [["property-owners", "propertyOwners", "owners"] as [string, string, string]]
             : []),
@@ -1280,6 +1279,12 @@ export function LandlordSectionWorkspace({
             const value = await apiRequest<ValueRecord>(
               `${base}${path ? `/${path}` : ""}`,
             );
+            if (section === "Properties" && path === "properties" && !signal.aborted) {
+              setData((current) => ({
+                ...current,
+                properties: rowsFor(value, "properties"),
+              }));
+            }
             const fetched: Array<readonly [string, unknown]> = [
               [key, collection ? rowsFor(value, collection) : value],
             ];
@@ -3878,6 +3883,61 @@ export function LandlordSectionWorkspace({
   ) ?? []).sort((left, right) =>
     Number(right.tone === "urgent") - Number(left.tone === "urgent"),
   );
+
+  if (
+    loading &&
+    section === "Properties" &&
+    propertyAction?.type === "manage-property" &&
+    actionProperty
+  ) {
+    return (
+      <div className="landlord-section is-properties-section is-property-action-page">
+        <div className="property-workspace-page property-page-overlay">
+          <section
+            className="landlord-form-modal property-workspace-panel property-setup-drawer property-action-drawer property-manage-drawer"
+            aria-busy="true"
+            aria-labelledby="property-action-drawer-title"
+          >
+            <div className="property-manage-header">
+              <div className="property-manage-heading">
+                <span className="property-manage-kicker">PROPERTY WORKSPACE</span>
+                <div className="property-manage-title-row">
+                  <button
+                    type="button"
+                    className="property-manage-back-action"
+                    aria-label="Back to properties"
+                    onClick={closePropertyAction}
+                  >
+                    <ChevronLeft size={17} aria-hidden="true" />
+                  </button>
+                  {Boolean(actionProperty.photoFileId) && (
+                    <OrganisationFileImage
+                      organisationId={organisationId}
+                      fileId={actionProperty.photoFileId}
+                      alt={`${stringValue(actionProperty.name, "Property")} profile image`}
+                      className="property-manage-profile-image"
+                      fetchPriority="high"
+                    />
+                  )}
+                  <h2 id="property-action-drawer-title">
+                    {stringValue(actionProperty.name, "Property")}
+                    <span>{stringValue(actionProperty.type, "PROPERTY").replaceAll("_", " ")}</span>
+                    <span className={`property-manage-status is-${stringValue(actionProperty.status, "ACTIVE").toLowerCase()}`}>
+                      <i aria-hidden="true" />
+                      {stringValue(actionProperty.status, "ACTIVE").replaceAll("_", " ")}
+                    </span>
+                  </h2>
+                </div>
+                <p>{stringValue(actionProperty.address, "Location not provided")}</p>
+              </div>
+            </div>
+            <WorkspaceContentSkeleton section="Properties" />
+          </section>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className={`landlord-section${section === "Properties" ? " is-properties-section" : ""}${propertyAction?.type === "manage-property" || propertyAction?.type === "manage" ? " is-property-action-page" : ""}`}
@@ -13112,11 +13172,13 @@ function OrganisationFileImage({
   fileId,
   alt,
   className,
+  fetchPriority,
 }: {
   organisationId: string;
   fileId: unknown;
   alt: string;
   className: string;
+  fetchPriority?: "high" | "low" | "auto";
 }) {
   const [imageUrl, setImageUrl] = useState("");
   const [failed, setFailed] = useState(false);
@@ -13153,7 +13215,7 @@ function OrganisationFileImage({
         : "No property photo";
     return <span className={`landlord-photo-placeholder ${className}-placeholder`} role="img" aria-label={message}><Building2 size={22} /></span>;
   }
-  return <img className={className} src={imageUrl} alt={alt} onError={() => setFailed(true)} />;
+  return <img className={className} src={imageUrl} alt={alt} fetchPriority={fetchPriority} onError={() => setFailed(true)} />;
 }
 
 function TeamTenantTable({ organisationId, rows }: { organisationId: string; rows: ValueRecord[] }) {
