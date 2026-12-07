@@ -570,15 +570,11 @@ export class LandlordService {
     return sync;
   }
 
-  async dashboard(
+  async dashboardActivity(
     organisationId: string,
     role?: MembershipRole,
     userId?: string,
   ) {
-    await this.prisma.$transaction((transaction) =>
-      ensureTrialSubscription(transaction, organisationId),
-    );
-    await this.syncTenancyStatuses(organisationId, role, userId);
     const assignedPropertyIds =
       role === MembershipRole.MANAGER && userId
         ? (
@@ -588,6 +584,44 @@ export class LandlordService {
             })
           ).map(({ propertyId }) => propertyId)
         : undefined;
+
+    return {
+      recentActivity: await this.prisma.auditLog.findMany({
+        where:
+          role === MembershipRole.MANAGER
+            ? {
+                organisationId,
+                entityType: 'property',
+                entityId: { in: assignedPropertyIds ?? [] },
+              }
+            : { organisationId },
+        select: {
+          id: true,
+          action: true,
+          entityType: true,
+          entityId: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 8,
+      }),
+    };
+  }
+
+  async dashboard(
+    organisationId: string,
+    role?: MembershipRole,
+    userId?: string,
+  ) {
+    await this.prisma.$transaction((transaction) =>
+      ensureTrialSubscription(transaction, organisationId),
+    );
+    await this.syncTenancyStatuses(organisationId, role, userId);
+    const recentActivityRequest = this.dashboardActivity(
+      organisationId,
+      role,
+      userId,
+    );
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const [
@@ -697,19 +731,7 @@ export class LandlordService {
           status: { notIn: [MaintenanceStatus.COMPLETED, MaintenanceStatus.REJECTED] },
         },
       }),
-      this.prisma.auditLog.findMany({
-        where:
-          role === MembershipRole.MANAGER
-            ? {
-                organisationId,
-                entityType: 'property',
-                entityId: { in: assignedPropertyIds ?? [] },
-              }
-            : { organisationId },
-        select: { id: true, action: true, entityType: true, entityId: true, createdAt: true },
-        orderBy: { createdAt: 'desc' },
-        take: 8,
-      }),
+      recentActivityRequest.then(({ recentActivity }) => recentActivity),
       role === MembershipRole.MANAGER
         ? Promise.resolve([])
         : this.prisma.$queryRaw<Array<{ month: Date; collected: Prisma.Decimal }>>(

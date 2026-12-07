@@ -97,6 +97,80 @@ describe('LandlordService property manager access', () => {
   });
 });
 
+describe('LandlordService dashboard activity', () => {
+  it('limits manager activity to assigned properties', async () => {
+    const recentActivity = [
+      {
+        id: 'activity-1',
+        action: 'property.updated',
+        entityType: 'property',
+        entityId: 'property-1',
+        createdAt: new Date(),
+      },
+    ];
+    const prisma = {
+      propertyAssignment: {
+        findMany: vi.fn().mockResolvedValue([{ propertyId: 'property-1' }]),
+      },
+      auditLog: { findMany: vi.fn().mockResolvedValue(recentActivity) },
+    };
+    const service = new LandlordService(
+      prisma as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await expect(
+      service.dashboardActivity(
+        'organisation-1',
+        MembershipRole.MANAGER,
+        'manager-1',
+      ),
+    ).resolves.toEqual({ recentActivity });
+    expect(prisma.propertyAssignment.findMany).toHaveBeenCalledWith({
+      where: { userId: 'manager-1', property: { organisationId: 'organisation-1' } },
+      select: { propertyId: true },
+    });
+    expect(prisma.auditLog.findMany).toHaveBeenCalledWith({
+      where: {
+        organisationId: 'organisation-1',
+        entityType: 'property',
+        entityId: { in: ['property-1'] },
+      },
+      select: {
+        id: true,
+        action: true,
+        entityType: true,
+        entityId: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 8,
+    });
+  });
+
+  it('does not load dashboard aggregates to retrieve owner activity', async () => {
+    const prisma = {
+      auditLog: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const service = new LandlordService(
+      prisma as unknown as PrismaService,
+      {} as unknown as EmailService,
+      {} as ConfigService,
+    );
+
+    await expect(
+      service.dashboardActivity('organisation-1', MembershipRole.OWNER, 'owner-1'),
+    ).resolves.toEqual({ recentActivity: [] });
+    expect(prisma.auditLog.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organisationId: 'organisation-1' },
+        take: 8,
+      }),
+    );
+  });
+});
+
 describe('LandlordService settings updates', () => {
   it('updates only submitted landlord profile fields and audits the change', async () => {
     const transaction = {

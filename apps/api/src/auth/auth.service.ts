@@ -1552,25 +1552,38 @@ export class AuthService {
     }
 
     await this.prisma.$transaction(async (transaction) => {
-      if (input.accountType === 'landlord') {
-        await transaction.user.update({
+      const updateResult = await transaction.user.updateMany({
+        where: {
+          id: userId,
+          status: 'ACTIVE',
+          onboardingCompleted: false,
+        },
+        data: {
+          ...(input.accountType === 'landlord'
+            ? {
+                name:
+                  input.fullName?.trim() ||
+                  input.legalLandlordName?.trim() ||
+                  account.name,
+              }
+            : {}),
+          phone: input.telephone.trim(),
+          role: AccountRole.LANDLORD,
+          onboardingCompleted: true,
+        },
+      });
+      if (updateResult.count !== 1) {
+        const currentAccount = await transaction.user.findUnique({
           where: { id: userId },
-          data: {
-            name: input.fullName?.trim() || input.legalLandlordName?.trim() || account.name,
-            phone: input.telephone.trim(),
-            role: AccountRole.LANDLORD,
-            onboardingCompleted: true,
-          },
+          select: { status: true, onboardingCompleted: true },
         });
-      } else {
-        await transaction.user.update({
-          where: { id: userId },
-          data: {
-            phone: input.telephone.trim(),
-            role: AccountRole.LANDLORD,
-            onboardingCompleted: true,
-          },
-        });
+        if (!currentAccount || currentAccount.status !== 'ACTIVE') {
+          throw new UnauthorizedException('Account is unavailable');
+        }
+        if (currentAccount.onboardingCompleted) {
+          throw new BadRequestException('Onboarding has already been completed');
+        }
+        throw new BadRequestException('Onboarding could not be completed. Please try again');
       }
 
       const organisationName =

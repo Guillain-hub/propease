@@ -2,7 +2,9 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
+  HttpException,
   HttpStatus,
   Logger,
   Patch,
@@ -217,14 +219,36 @@ export class AuthController {
             : '/auth-redirect',
         ),
       );
-    } catch {
-      this.logger.warn('Google sign-in failed; redirecting to the login page');
+    } catch (error) {
+      const providerErrorCode =
+        providerError && /^[a-z0-9._-]{1,64}$/i.test(providerError)
+          ? providerError
+          : providerError
+            ? 'unrecognized'
+            : null;
+      const reason = providerErrorCode
+        ? `Google returned ${providerErrorCode}`
+        : !code || !state
+          ? 'callback is missing the authorization code or state'
+          : !request.cookies?.[googleStateCookie]
+            ? 'OAuth state cookie is missing'
+            : error instanceof HttpException
+              ? error.message.replace(/[\r\n]+/g, ' ').slice(0, 160)
+              : error instanceof Error
+                ? error.name
+                : 'unknown callback error';
+      this.logger.warn(
+        `Google sign-in failed (${reason}); returning to the auth page`,
+      );
+      const failedFlow = request.cookies?.[googleFlowCookie];
       response.redirect(
         302,
         this.auth.frontendUrl(
-          request.cookies?.[googleFlowCookie] === 'tenant'
+          failedFlow === 'tenant'
             ? '/login?flow=tenant&authError=google'
-            : '/login?authError=google',
+            : failedFlow === 'register'
+              ? '/register?authError=google'
+              : '/login?authError=google',
         ),
       );
     }
@@ -268,11 +292,13 @@ export class AuthController {
   ): Promise<void> {
     await this.auth.logout(request.cookies?.[refreshCookie]);
     response.clearCookie(accessCookie, this.cookieOptions('/'));
+    response.clearCookie(accessCookie, this.cookieOptions('/api/v1/auth'));
     response.clearCookie(accessCookie, this.cookieOptions('/api/v1'));
     response.clearCookie(refreshCookie, this.cookieOptions('/api/v1/auth'));
   }
 
   @Get('me')
+  @Header('Cache-Control', 'no-store')
   @UseGuards(JwtAccessGuard)
   async me(
     @CurrentUser() user: AccessTokenClaims,
@@ -320,6 +346,7 @@ export class AuthController {
     response: Response,
     tokens: AuthTokens,
   ): void {
+    response.clearCookie(accessCookie, this.cookieOptions('/api/v1/auth'));
     response.clearCookie(accessCookie, this.cookieOptions('/api/v1'));
     response.cookie(accessCookie, tokens.accessToken, {
       ...this.cookieOptions('/'),

@@ -126,7 +126,13 @@ export function AuthForm({ mode }: AuthFormProps) {
         );
       }
       if (verifyCode) {
-        router.replace(tenantFlow ? "/auth-redirect?flow=tenant" : "/auth-redirect");
+        router.replace(
+          isRegister
+            ? "/onboarding"
+            : tenantFlow
+              ? "/auth-redirect?flow=tenant"
+              : "/auth-redirect",
+        );
         return;
       }
       setOtpRequested(true);
@@ -190,6 +196,10 @@ export function AuthForm({ mode }: AuthFormProps) {
             ? result.message.join(". ")
             : result.message || "We couldn't complete your request.",
         );
+      }
+      if (isRegister) {
+        window.location.assign("/onboarding");
+        return;
       }
       router.replace(tenantFlow ? "/auth-redirect?flow=tenant" : "/auth-redirect");
     } catch (error) {

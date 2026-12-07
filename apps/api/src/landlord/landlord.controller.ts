@@ -95,6 +95,19 @@ export class LandlordController {
     private readonly pdf: PdfService,
   ) {}
 
+  @Get('activity')
+  dashboardActivity(
+    @Param('organisationId', ParseUUIDPipe) organisationId: string,
+    @CurrentUser() user: AccessTokenClaims,
+    @Req() request: Request,
+  ) {
+    return this.landlord.dashboardActivity(
+      organisationId,
+      actorRole(request),
+      user.sub,
+    );
+  }
+
   @Get()
   dashboard(
     @Param('organisationId', ParseUUIDPipe) organisationId: string,
