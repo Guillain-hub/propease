@@ -141,8 +141,6 @@ export class LeaseAgreementFieldsInput {
   breachFixDays?: number;
   @IsOptional() @IsInt() @Min(0) @Max(600)
   rentFixedMonths?: number;
-  @IsOptional() @IsInt() @Min(1) @Max(365)
-  increaseNoticeDays?: number;
   @IsOptional() @IsIn(['WRITTEN_LETTER', 'EMAIL', 'WHATSAPP_SMS'])
   noticeMethod?: string;
   @IsOptional() @IsBoolean()

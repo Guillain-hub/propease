@@ -73,8 +73,6 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
       { name: "landlordName", label: "Landlord's full legal name", placeholder: "Full legal name" },
       { name: "landlordTel", label: "Landlord telephone", placeholder: "+250 788 000 000" },
       { name: "landlordApprovalEmail", label: "Landlord approval email", type: "email", placeholder: "name@example.com" },
-      { name: "landlordId", label: "Landlord's ID or passport number", placeholder: "National ID or Passport" },
-      { name: "landlordIdPlace", label: "Landlord ID place of issue", placeholder: "e.g. Kigali, Rwanda" },
     ],
   },
   {
@@ -100,18 +98,17 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
         type: "select",
         required: true,
         options: [
-          { value: "BANK_TRANSFER", label: "Bank transfer" },
+          { value: "BANK_TRANSFER", label: "Bank payment" },
           { value: "MOBILE_MONEY", label: "Mobile money" },
           { value: "CASH", label: "Cash" },
         ],
       },
-      { name: "paymentBankName", label: "Payment method / Bank name", required: true, placeholder: "e.g. Bank of Kigali" },
-      { name: "paymentAccount", label: "Account number / MoMo number", required: true },
+      { name: "paymentBankName", label: "Bank name", required: true, placeholder: "e.g. Bank of Kigali" },
+      { name: "paymentAccount", label: "Account number / Mobile money number", required: true },
       { name: "paymentAccountOwner", label: "Account owner name", required: true },
       { name: "paymentReference", label: "Payment reference (unit / house name)", required: true },
       { name: "advancePaid", label: "Advance rent", type: "select", required: true, options: yesNo },
       { name: "advanceAmount", label: "Advance rent amount", type: "number", min: "0.01", step: "0.01" },
-      { name: "depositReturnDays", label: "Return deadline (days)", type: "number", min: "1", max: "365", required: true },
     ],
   },
   {
@@ -123,7 +120,6 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
   {
     title: "Property rules",
     fields: [
-      { name: "inspectionNoticeHours", label: "Inspection notice (hours)", type: "number", min: "1", max: "720", required: true },
       { name: "maxOccupants", label: "Maximum occupants (optional)", type: "number", min: "1", max: "100" },
       { name: "petsAllowed", label: "Pets allowed?", type: "select", options: [{ value: "", label: "Not specified" }, ...yesNo] },
       { name: "subletAllowed", label: "Subletting allowed?", type: "select", required: true, options: yesNo },
@@ -139,7 +135,7 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
     title: "Renewal terms",
     fields: [
       { name: "renewalNoticeDays", label: "Renewal notice (days before expiry)", type: "number", min: "1", max: "365", required: true },
-      { name: "renewalIncreasePercent", label: "Renewal rent increase (%)", type: "number", min: "0", max: "100", required: true },
+      { name: "renewalIncreasePercent", label: "Renewal rent increase (%) (optional)", type: "number", min: "0", max: "100" },
     ],
   },
   {
@@ -147,7 +143,6 @@ const groups: Array<{ title: string; fields: FieldDefinition[] }> = [
     fields: [
       { name: "tenantExitNoticeDays", label: "Tenant early-exit notice (days)", type: "number", min: "1", max: "365", required: true },
       { name: "earlyExitPenalty", label: "Early-exit penalty (% of remaining rent)", type: "number", min: "0", max: "100", step: "0.01", required: true },
-      { name: "increaseNoticeDays", label: "Rent increase notice (days)", type: "number", min: "1", max: "365", required: true },
       { name: "witnessRequired", label: "Include witness signature block?", type: "select", required: true, options: [{ value: "false", label: "No" }, { value: "true", label: "Yes (Two witness blocks)" }] },
     ],
   },
@@ -158,10 +153,6 @@ const stageFieldNames: Record<number, readonly FieldName[]> = {
     "landlordName",
     "landlordTel",
     "landlordApprovalEmail",
-    "landlordId",
-    "landlordIdPlace",
-    "tenantId",
-    "tenantIdPlace",
   ],
   1: [
     "currency",
@@ -172,12 +163,10 @@ const stageFieldNames: Record<number, readonly FieldName[]> = {
     "paymentReference",
     "advancePaid",
     "advanceAmount",
-    "depositReturnDays",
   ],
   2: [
     "utilityPayer",
     ...utilityOptions.map((utility) => utility.field),
-    "inspectionNoticeHours",
     "maxOccupants",
     "petsAllowed",
     "subletAllowed",
@@ -187,7 +176,6 @@ const stageFieldNames: Record<number, readonly FieldName[]> = {
     "renewalIncreasePercent",
     "tenantExitNoticeDays",
     "earlyExitPenalty",
-    "increaseNoticeDays",
     "witnessRequired",
     "specialConditions",
   ],
@@ -200,7 +188,11 @@ function isFieldVisible(
 ) {
   if (field.name === "landlordTel" && managementMode) return false;
   if (field.name === "landlordApprovalEmail" && !managementMode) return false;
-  if (field.name === "paymentAccount" && values.paymentMethod === "CASH") return false;
+  if (field.name === "paymentBankName") return values.paymentMethod === "BANK_TRANSFER";
+  if (
+    ["paymentAccount", "paymentAccountOwner", "paymentReference"].includes(field.name) &&
+    values.paymentMethod === "CASH"
+  ) return false;
   if (
     ["advanceAmount", "advanceStart", "advanceEnd"].includes(field.name) &&
     values.advancePaid !== "true"
@@ -219,9 +211,17 @@ function isFieldRequired(
   values: LeaseAgreementFormValues,
 ) {
   if (
-    ["landlordName", "landlordTel", "landlordId", "landlordIdPlace"].includes(field.name)
+    ["landlordName", "landlordTel"].includes(field.name)
   ) return !managementMode;
   if (field.name === "landlordApprovalEmail") return managementMode;
+  if (field.name === "paymentBankName") {
+    return values.paymentMethod === "BANK_TRANSFER";
+  }
+  if (
+    ["paymentAccount", "paymentAccountOwner", "paymentReference"].includes(field.name)
+  ) {
+    return values.paymentMethod !== "CASH";
+  }
   if (field.name === "advanceAmount") return values.advancePaid === "true";
   return field.required === true;
 }
@@ -281,15 +281,13 @@ export function getLeaseAgreementStageIssues(
 export function defaultLeaseAgreementValues(currency: string): LeaseAgreementFormValues {
   return {
     landlordName: "",
-    landlordId: "",
-    landlordIdPlace: "",
     landlordTel: "",
     landlordApprovalEmail: "",
     tenantId: "",
     tenantIdPlace: "",
     currency: /^[A-Z]{3}$/.test(currency) ? currency : "RWF",
     renewalNoticeDays: "30",
-    renewalIncreasePercent: "5",
+    renewalIncreasePercent: "",
     paymentMethod: "BANK_TRANSFER",
     paymentBankName: "",
     paymentAccount: "",
@@ -306,13 +304,11 @@ export function defaultLeaseAgreementValues(currency: string): LeaseAgreementFor
     utilityInternet: "TENANT",
     utilityCookingGas: "TENANT",
     customUtilities: "[]",
-    inspectionNoticeHours: "48",
     maxOccupants: "",
     petsAllowed: "",
     subletAllowed: "false",
     tenantExitNoticeDays: "30",
     earlyExitPenalty: "25",
-    increaseNoticeDays: "60",
     witnessRequired: "false",
     specialConditions: "",
   };
@@ -398,6 +394,10 @@ export function serializeLeaseAgreementValues(
     utilities,
     customUtilities,
   };
+  delete fields.landlordId;
+  delete fields.landlordIdPlace;
+  delete fields.inspectionNoticeHours;
+  delete fields.increaseNoticeDays;
   delete fields.utilityPayer;
   for (const utility of utilityOptions) delete fields[utility.field];
 
@@ -405,10 +405,8 @@ export function serializeLeaseAgreementValues(
     "renewalNoticeDays",
     "renewalIncreasePercent",
     "depositReturnDays",
-    "inspectionNoticeHours",
     "maxOccupants",
     "tenantExitNoticeDays",
-    "increaseNoticeDays",
   ]) {
     const field = values[key];
     if (field) fields[key] = Number(field);
@@ -427,7 +425,14 @@ export function serializeLeaseAgreementValues(
   ]) {
     if (!values[key]) delete fields[key];
   }
-  if (values.paymentMethod === "CASH") delete fields.paymentAccount;
+  if (values.paymentMethod === "CASH") {
+    delete fields.paymentAccount;
+    delete fields.paymentAccountOwner;
+    delete fields.paymentBankName;
+    delete fields.paymentReference;
+  } else if (values.paymentMethod !== "BANK_TRANSFER") {
+    delete fields.paymentBankName;
+  }
   if (values.advancePaid !== "true") {
     delete fields.advanceAmount;
   }

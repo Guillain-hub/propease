@@ -39,7 +39,6 @@ export function SiteFooter() {
         <div className="footer-main">
           <div className="footer-brand-column">
             <Brand footer />
-            <p>Your Properties. Your Tenants. One Easy System.</p>
             <span className="footer-location"><MapPin size={15} /> Kigali, Rwanda</span>
           </div>
           {footerGroups.map((group) => (

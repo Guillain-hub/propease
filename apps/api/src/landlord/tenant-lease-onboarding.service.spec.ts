@@ -90,7 +90,6 @@ function completeAgreementFields(): LeaseAgreementFieldsInput {
     tenantExitNoticeDays: 30,
     breachFixDays: 14,
     rentFixedMonths: 12,
-    increaseNoticeDays: 60,
     witnessRequired: false,
   };
 }
@@ -222,15 +221,41 @@ describe('TenantLeaseOnboardingService', () => {
         expect.objectContaining({
           heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
           body: expect.stringMatching(
-            /Garbage collection: Landlord[\s\S]*Solar power: Landlord/,
+            /Garbage collection: covered by the Landlord\.[\s\S]*Solar power: covered by the Landlord\./,
           ),
         }),
       ]),
       expect.any(Object),
     );
+    const utilitiesCall = pdf.renderDocument.mock.calls[
+      pdf.renderDocument.mock.calls.length - 1
+    ];
+    const utilitiesBody = utilitiesCall?.[1]?.find(
+      (section: { heading: string }) =>
+        section.heading === 'ARTICLE 4 — Utilities, occupancy and house rules',
+    )?.body as string;
+    expect(utilitiesBody).not.toMatch(
+      /Water:|Electricity:|Internet:|all remaining utilities|consumption charges/,
+    );
+    const utilitiesSections = utilitiesCall?.[1] as Array<{
+      heading: string;
+      body: string;
+    }>;
+    expect(utilitiesSections.find(
+      (section) => section.heading === 'ARTICLE 5 — Renewal and early termination',
+    )?.body).toContain('proposed monthly rent increase is 5%');
 
     await expect(
-      service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, input),
+      service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, {
+        ...input,
+        lease: {
+          ...input.lease,
+          agreement: {
+            ...completeAgreementFields(),
+            renewalIncreasePercent: undefined,
+          },
+        },
+      }),
     ).resolves.toEqual(Buffer.from('pdf'));
     expect(pdf.renderDocument).toHaveBeenCalledWith(
       'Residential Rental Agreement — Draft Preview',
@@ -240,7 +265,85 @@ describe('TenantLeaseOnboardingService', () => {
       ]),
       expect.any(Object),
     );
-    expect(propertyModel.findFirst).toHaveBeenCalledTimes(2);
+    const optionalRenewalSections = pdf.renderDocument.mock.calls[
+      pdf.renderDocument.mock.calls.length - 1
+    ]?.[1] as Array<{ heading: string; body: string }>;
+    const optionalRenewalBody = optionalRenewalSections.find(
+      (section) => section.heading === 'ARTICLE 5 — Renewal and early termination',
+    )?.body;
+    expect(optionalRenewalBody).not.toContain('proposed monthly rent increase');
+    expect(optionalRenewalBody).not.toContain('A rent increase requires');
+    expect(pdf.renderDocument).toHaveBeenLastCalledWith(
+      'Residential Rental Agreement — Draft Preview',
+      expect.arrayContaining([
+        expect.objectContaining({
+          heading: 'ARTICLE 3 — Cash payments and receipts',
+          body: expect.stringMatching(/paid in cash[\s\S]*written receipt/),
+        }),
+      ]),
+      expect.any(Object),
+    );
+
+    await expect(
+      service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, {
+        ...input,
+        lease: {
+          ...input.lease,
+          agreement: {
+            ...completeAgreementFields(),
+            paymentMethod: 'MOBILE_MONEY',
+            paymentAccount: '0780000000',
+            paymentAccountOwner: 'Alex Landlord',
+            paymentReference: 'Unit 4',
+          },
+        },
+      }),
+    ).resolves.toEqual(Buffer.from('pdf'));
+    const mobilePaymentSections = pdf.renderDocument.mock.calls[
+      pdf.renderDocument.mock.calls.length - 1
+    ]?.[1] as Array<{ heading: string; body: string }>;
+    const mobilePaymentSection = mobilePaymentSections.find(
+      (section) =>
+        section.heading === 'ARTICLE 3 — Designated payment details and proof',
+    )?.body;
+    expect(mobilePaymentSection).toMatch(
+      /Mobile money number: 0780000000[\s\S]*Account owner: Alex Landlord[\s\S]*Payment reference: Unit 4/,
+    );
+    expect(mobilePaymentSection).not.toContain('Bank:');
+
+    await expect(
+      service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, {
+        ...input,
+        lease: {
+          ...input.lease,
+          agreement: {
+            ...completeAgreementFields(),
+            advancePaid: true,
+            advanceAmount: '2450',
+          },
+        },
+      }),
+    ).resolves.toEqual(Buffer.from('pdf'));
+    const advanceCall = pdf.renderDocument.mock.calls[
+      pdf.renderDocument.mock.calls.length - 1
+    ];
+    const advanceSections = advanceCall?.[1] as Array<{
+      heading: string;
+      body: string;
+    }>;
+    expect(advanceSections.find(
+      (section) => section.heading === 'ARTICLE 2 — Rent, deposit and move-in payment',
+    )?.body).toMatch(
+      /covers 2 full months, with RWF 50 remaining as a rent credit[\s\S]*next rent payment is due March 1, 2027/,
+    );
+    const partiesBody = advanceSections.find(
+      (section) => section.heading === 'Agreement and parties',
+    )?.body;
+    expect(partiesBody).not.toContain('ID-100');
+    expect(advanceSections.find(
+      (section) => section.heading === 'ARTICLE 4 — Utilities, occupancy and house rules',
+    )?.body).not.toMatch(/inspection notice|hours' notice/i);
+    expect(propertyModel.findFirst).toHaveBeenCalledTimes(4);
   });
 
   it('creates an amendment offer without changing the current lease', async () => {

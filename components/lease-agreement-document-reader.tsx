@@ -188,9 +188,7 @@ export function LeaseAgreementDocumentReader({
               <h2>PARTIES AND PREMISES</h2>
               <p>
                 <strong>1. THE LESSOR (LANDLORD):</strong>{" "}
-                <strong>{document.landlordName}</strong>, holder of National ID /
-                Passport No. <strong>{document.landlordId}</strong>, issued at{" "}
-                <strong>{document.landlordIssuePlace}</strong>, reachable at{" "}
+                <strong>{document.landlordName}</strong>, reachable at{" "}
                 <strong>{document.landlordPhone}</strong>
                 {document.managementCompanyMode && (
                   <>
@@ -249,10 +247,28 @@ export function LeaseAgreementDocumentReader({
                   <>
                     Upon execution of this Agreement, the Tenant shall pay
                     advance rent in the sum of{" "}
-                    <strong>{document.advanceRent}</strong>, covering the initial{" "}
-                    <strong>{document.advanceMonths} month(s)</strong> of
-                    occupancy. Subsequent recurring rent payments shall resume
+                    <strong>{document.advanceRent}</strong>, covering{" "}
+                    <strong>
+                      {document.advanceMonths === "0"
+                        ? "less than one full month"
+                        : `${document.advanceMonths} full ${document.advanceMonths === "1" ? "month" : "months"}`}
+                    </strong>{" "}
+                    of occupancy
+                    {document.advanceRentCredit && (
+                      <>
+                        , with{" "}
+                        <strong>{document.advanceRentCredit}</strong> remaining
+                        as a rent credit
+                      </>
+                    )}
+                    . Subsequent recurring rent payments shall resume
                     automatically once the advance rent credit period has elapsed.
+                    {document.nextRentPaymentDate && (
+                      <>
+                        {" "}The next rent payment is due{" "}
+                        <strong>{document.nextRentPaymentDate}</strong>.
+                      </>
+                    )}
                   </>
                 ) : (
                   "No advance rent is paid under this Agreement."
@@ -278,7 +294,7 @@ export function LeaseAgreementDocumentReader({
                     <tr>
                       <th>
                         {document.advanceEnabled
-                          ? `Advance Rent (${document.advanceMonths} month(s) @ ${document.monthlyRent}/mo)`
+                          ? `Advance Rent (${document.advanceMonths} full ${document.advanceMonths === "1" ? "month" : "months"} @ ${document.monthlyRent}/mo)`
                           : "First Month Base Rent"}
                       </th>
                       <td>
@@ -304,32 +320,53 @@ export function LeaseAgreementDocumentReader({
             </section>
 
             <section className="lease-agreement-article">
-              <h2>ARTICLE 3 — DESIGNATED BANKING DETAILS &amp; PAYMENT PROOF</h2>
+              <h2>
+                {document.paymentMethod === "Cash"
+                  ? "ARTICLE 3 — CASH PAYMENTS & RECEIPTS"
+                  : "ARTICLE 3 — DESIGNATED PAYMENT DETAILS & PAYMENT PROOF"}
+              </h2>
               <p>
-                All rental and deposit payments shall be remitted via{" "}
-                <strong>{document.paymentMethod}</strong> to the designated
-                account below, quoting the mandatory payment reference on every
-                transfer. The Tenant shall provide official proof of payment to
-                the Landlord.
+                {document.paymentMethod === "Cash" ? (
+                  <>
+                    Rent and other lease payments shall be paid in cash to the
+                    Landlord. The Landlord shall issue a written receipt for
+                    each payment.
+                  </>
+                ) : (
+                  <>
+                    All rental and deposit payments shall be made via{" "}
+                    <strong>{document.paymentMethod}</strong> to the designated
+                    account below, quoting the payment reference. The Tenant
+                    shall provide proof of payment to the Landlord.
+                  </>
+                )}
               </p>
-              <dl className="lease-agreement-banking-grid">
-                <div>
-                  <dt>Bank / Provider</dt>
-                  <dd>{document.bankProvider}</dd>
-                </div>
-                <div>
-                  <dt>Account / MoMo No.</dt>
-                  <dd>{document.accountNumber}</dd>
-                </div>
-                <div>
-                  <dt>Account Owner Name</dt>
-                  <dd>{document.accountOwner}</dd>
-                </div>
-                <div>
-                  <dt>Payment Reference</dt>
-                  <dd>{document.paymentReference}</dd>
-                </div>
-              </dl>
+              {document.paymentMethod !== "Cash" && (
+                <dl className="lease-agreement-banking-grid">
+                  {document.paymentMethod === "Bank payment" && (
+                    <div>
+                      <dt>Bank</dt>
+                      <dd>{document.bankProvider}</dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt>
+                      {document.paymentMethod === "Mobile money"
+                        ? "Mobile money number"
+                        : "Account number"}
+                    </dt>
+                    <dd>{document.accountNumber}</dd>
+                  </div>
+                  <div>
+                    <dt>Account Owner Name</dt>
+                    <dd>{document.accountOwner}</dd>
+                  </div>
+                  <div>
+                    <dt>Payment Reference</dt>
+                    <dd>{document.paymentReference}</dd>
+                  </div>
+                </dl>
+              )}
             </section>
 
             <section className="lease-agreement-article">
@@ -339,11 +376,6 @@ export function LeaseAgreementDocumentReader({
                 cover and pay for{" "}
                 <strong>
                   {document.landlordUtilities.join(", ") || "no recurring utilities"}
-                </strong>
-                . The Tenant shall be responsible for registering and paying
-                consumption charges for{" "}
-                <strong>
-                  {document.tenantUtilities.join(", ") || "all remaining utilities"}
                 </strong>
                 .
               </p>
@@ -356,13 +388,12 @@ export function LeaseAgreementDocumentReader({
                 <strong>{document.sublettingAllowed}</strong>.
               </p>
               <p>
-                <strong>4.3 Maintenance &amp; Right of Inspection.</strong> The
+                <strong>4.3 Maintenance &amp; Care.</strong> The
                 Landlord shall maintain the structural integrity and essential
                 installations of the Premises, whereas the Tenant shall promptly
                 repair damage caused by the Tenant’s misuse or negligence. The
-                Landlord or authorized agent may inspect the Premises upon giving
-                at least <strong>{document.inspectionNoticeHours} hours’</strong>{" "}
-                prior notice to the Tenant.
+                Tenant shall keep the Premises clean and promptly report
+                maintenance concerns to the Landlord.
               </p>
             </section>
 
@@ -372,11 +403,15 @@ export function LeaseAgreementDocumentReader({
                 <strong>5.1 Lease Renewal &amp; Escalation.</strong> Either party
                 shall notify the other in writing at least{" "}
                 <strong>{document.renewalNoticeDays} days</strong> prior to
-                expiration regarding renewal or intent to vacate. Upon renewal
-                for a subsequent term, monthly rent shall adjust by{" "}
-                <strong>{document.renewalIncreasePercent}%</strong>, subject to{" "}
-                <strong>{document.rentIncreaseNoticeDays} days’</strong> advance
-                notice.
+                expiration regarding renewal or intent to vacate.
+                {document.renewalIncreasePercent !== "" && (
+                  <>
+                    {" "}Upon renewal for a subsequent term, the proposed
+                    monthly rent increase is{" "}
+                    <strong>{document.renewalIncreasePercent}%</strong>, subject
+                    to written agreement.
+                  </>
+                )}
               </p>
               <p>
                 <strong>5.2 Early Termination.</strong> If the Tenant elects to

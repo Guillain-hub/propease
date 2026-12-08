@@ -4,8 +4,6 @@ export type LeaseAgreementDocumentData = {
   currency: string;
   paymentFrequency: string;
   landlordName: string;
-  landlordId: string;
-  landlordIssuePlace: string;
   landlordPhone: string;
   landlordEmail: string;
   managementCompanyMode: boolean;
@@ -22,6 +20,8 @@ export type LeaseAgreementDocumentData = {
   advanceEnabled: boolean;
   advanceRent: string;
   advanceMonths: string;
+  advanceRentCredit: string;
+  nextRentPaymentDate: string;
   securityDeposit: string;
   depositReturnDays: string;
   totalMoveInPayable: string;
@@ -31,14 +31,11 @@ export type LeaseAgreementDocumentData = {
   accountOwner: string;
   paymentReference: string;
   landlordUtilities: string[];
-  tenantUtilities: string[];
   maxOccupants: string;
   petsAllowed: string;
   sublettingAllowed: string;
-  inspectionNoticeHours: string;
   renewalNoticeDays: string;
   renewalIncreasePercent: string;
-  rentIncreaseNoticeDays: string;
   earlyExitNoticeDays: string;
   earlyExitPenaltyPercent: string;
   inspectionAndConditions: string;

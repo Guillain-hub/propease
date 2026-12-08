@@ -3900,6 +3900,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .lease-agreement-pdf-controls button { min-width: 88px; }
 }
 .property-onboarding-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
+.lease-party-details-heading { grid-column: 1 / -1; margin: 4px 0 -3px; border-bottom: 1px solid #e8edf2; padding-bottom: 7px; color: #344a63; font-size: 12px; font-weight: 700; }
 .lease-guided-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 24px; }
 .lease-guided-main { min-width: 0; }
 .lease-wizard-tenant-card { display: flex; align-items: center; gap: 11px; margin: 0 0 14px; border: 1px solid #e5e9ef; border-radius: 10px; padding: 10px 13px; background: #fff; }
@@ -3934,10 +3935,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .lease-deposit-shortcut { display: flex; align-items: center; gap: 8px; }
 .lease-deposit-shortcut input { min-width: 0; flex: 1; }
 .lease-deposit-shortcut button { min-height: 34px; flex: 0 0 auto; border: 1px solid #d9e0e7; border-radius: 6px; padding: 6px 9px; background: #f7f9fb; color: #34445a; font-size: 12px; font-weight: 650; cursor: pointer; }
-.lease-wizard-section-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+.lease-wizard-section-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 16px 0 12px; }
 .lease-wizard-section-toolbar p { margin: 0; color: #687386; font-size: 12px; line-height: 1.5; }
 .lease-wizard-section-toolbar button { min-height: 34px; display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 6px; border: 1px solid #d9e0e7; border-radius: 7px; padding: 6px 9px; background: #fff; color: #243950; font-size: 12px; font-weight: 650; cursor: pointer; }
 .lease-wizard-section-toolbar button:disabled { cursor: not-allowed; opacity: .5; }
+.lease-date-control { position: relative; display: block; width: 100%; }
+.lease-date-control-label { position: absolute; z-index: 3; inset: 50% auto auto 11px; max-width: calc(100% - 46px); overflow: hidden; color: #25364b; text-overflow: ellipsis; white-space: nowrap; transform: translateY(-50%); pointer-events: none; }
+.lease-date-control input { position: relative; z-index: 2; width: 100%; background: transparent; color: transparent; -webkit-text-fill-color: transparent; cursor: pointer; }
+.lease-date-control input::-webkit-calendar-picker-indicator { opacity: 1; cursor: pointer; }
+.lease-advance-summary-note { grid-column: 1 / -1; margin: -2px 0 0; color: #687386; font-size: 12px; line-height: 1.45; }
 .lease-profile-message { margin: -2px 0 10px; color: #a05a20; font-size: 12px; line-height: 1.45; }
 .lease-special-conditions { margin-bottom: 12px; }
 .lease-clause-chips { display: flex; flex-wrap: wrap; gap: 7px; margin: -2px 0 15px; }
@@ -23600,7 +23606,7 @@ body:has(.tenant-lease-assignment-drawer[aria-modal="true"]) {
   gap: 13px 15px;
 }
 .tenant-lease-assignment-drawer .lease-rent-fields {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .tenant-lease-assignment-drawer .lease-section2-card .landlord-field {
   min-width: 0;

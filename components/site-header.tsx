@@ -25,25 +25,15 @@ export function Brand({ footer = false }: { footer?: boolean }) {
       className={`brand${footer ? " brand-footer" : ""}`}
       aria-label="PropEase home"
     >
-      {footer ? (
-        <>
-          <span className="brand-icon" aria-hidden="true">
-            <span />
-            <span />
-          </span>
-          <span>Prop<span className="brand-accent">Ease</span></span>
-        </>
-      ) : (
-        <span className="brand-logo">
-          <Image
-            src="/images/new logo.png"
-            alt=""
-            fill
-            priority
-            sizes="(max-width: 620px) 150px, 190px"
-          />
-        </span>
-      )}
+      <span className="brand-logo">
+        <Image
+          src="/images/new logo.png"
+          alt=""
+          fill
+          priority
+          sizes="(max-width: 620px) 150px, 190px"
+        />
+      </span>
     </Link>
   );
 }

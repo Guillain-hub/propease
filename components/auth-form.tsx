@@ -7,6 +7,19 @@ import { ArrowLeft, Eye, EyeOff, Mail } from "lucide-react";
 type AuthFormProps = { mode: "login" | "register" };
 type ApiError = { message?: string | string[] };
 
+async function readApiResponse<T>(response: Response): Promise<T> {
+  const body = await response.text();
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error(
+      response.status >= 500
+        ? `The PropEase API returned an unexpected response (HTTP ${response.status}). Check that the API server is running and review its logs.`
+        : `The PropEase API returned a non-JSON response (HTTP ${response.status}).`,
+    );
+  }
+}
+
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
 ).replace(/\/+$/, "");
@@ -75,7 +88,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           ...(invitationToken ? { invitationToken } : {}),
         }),
       });
-      const result = await response.json() as ApiError & { authorizationUrl?: string };
+      const result = await readApiResponse<ApiError & { authorizationUrl?: string }>(response);
       if (!response.ok || !result.authorizationUrl) {
         throw new Error(
           Array.isArray(result.message)
@@ -117,7 +130,7 @@ export function AuthForm({ mode }: AuthFormProps) {
               : { email: email.trim() },
           ),
       });
-      const result = await response.json() as ApiError;
+      const result = await readApiResponse<ApiError>(response);
       if (!response.ok) {
         throw new Error(
           Array.isArray(result.message)
@@ -189,7 +202,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const result = await response.json() as ApiError;
+      const result = await readApiResponse<ApiError>(response);
       if (!response.ok) {
         throw new Error(
           Array.isArray(result.message)

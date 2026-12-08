@@ -94,11 +94,8 @@ function validateAgreementFields(
     'advancePaid',
     'depositReturnDays',
     'utilities',
-    'inspectionNoticeHours',
     'subletAllowed',
     'tenantExitNoticeDays',
-    'increaseNoticeDays',
-    'renewalIncreasePercent',
     'earlyExitPenalty',
     'witnessRequired',
   ];
@@ -174,11 +171,42 @@ function formatSnapshotDate(value: unknown): string {
   return typeof value === 'string' ? value.slice(0, 10) : '';
 }
 
+function dateAfterMonths(value: string, months: number): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isSafeInteger(months) || months < 0) {
+    return '';
+  }
+  const [year, month, day] = value.split('-').map(Number);
+  const monthIndex = month - 1 + months;
+  const targetYear = year + Math.floor(monthIndex / 12);
+  const targetMonth = monthIndex % 12;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  if (!Number.isFinite(lastDay)) return '';
+  return `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(Math.min(day, lastDay)).padStart(2, '0')}`;
+}
+
+function agreementDateLabel(value: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return '';
+  const [year, month, day] = value.split('-').map(Number);
+  return new Intl.DateTimeFormat('en', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(year, month - 1, day)));
+}
+
 function formatMoney(value: unknown, currency: string): string {
   const amount = Number(value);
   return Number.isFinite(amount)
     ? `${currency} ${amount.toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     : `${currency} 0.00`;
+}
+
+function formatAdvanceCredit(value: Prisma.Decimal, currency: string): string {
+  const [whole, fraction] = value
+    .toFixed(currency === 'RWF' ? 0 : 2)
+    .split('.');
+  return `${currency} ${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}${fraction ? `.${fraction}` : ''}`;
 }
 
 function termMonths(startValue: unknown, endValue: unknown): number {
@@ -232,11 +260,6 @@ function snapshotSections(
       : fallback;
   const money = (key: string, fallback = '0') =>
     formatMoney(fields[key] ?? fallback, currency);
-  const payerNames: Record<string, string> = {
-    LANDLORD: 'Landlord',
-    TENANT: 'Tenant',
-    NOT_APPLICABLE: 'Not applicable',
-  };
   const utilityNames: Record<string, string> = {
     water: 'Water',
     garbage: 'Garbage collection',
@@ -247,32 +270,50 @@ function snapshotSections(
     serviceCharges: 'Service charges',
   };
   const utilityTerms = Object.entries(utilityNames)
-    .filter(([key]) => ['LANDLORD', 'TENANT'].includes(String(utilities[key])))
-    .map(
-      ([key, label]) =>
-        `${label}: ${payerNames[String(utilities[key])] ?? 'Not specified'}`,
-    );
+    .filter(([key]) => utilities[key] === 'LANDLORD')
+    .map(([, label]) => `${label}: covered by the Landlord.`);
   const customUtilityTerms = Array.isArray(fields.customUtilities)
     ? fields.customUtilities
         .filter(
           (utility): utility is Record<string, unknown> =>
-            utility !== null && typeof utility === 'object',
+            utility !== null &&
+            typeof utility === 'object' &&
+            utility.payer === 'LANDLORD',
         )
         .map((utility) => {
           const name =
             typeof utility.name === 'string' ? utility.name : 'Utility';
-          const payer =
-            typeof utility.payer === 'string' ? utility.payer : '';
-          return `${name}: ${payerNames[payer] ?? 'Not specified'}`;
+          return `${name}: covered by the Landlord.`;
         })
     : [];
   const leaseMonths = termMonths(lease.startDate, lease.endDate);
-  const rentAmount = Number(lease.rentAmount);
-  const advanceAmount = Number(fields.advanceAmount);
-  const advanceMonths =
-    rentAmount > 0 && advanceAmount > 0
-      ? (advanceAmount / rentAmount).toFixed(2)
-      : '0';
+  const rentAmount = new Prisma.Decimal(String(lease.rentAmount ?? 0));
+  const advanceAmount = new Prisma.Decimal(String(fields.advanceAmount ?? 0));
+  const advanceRatio =
+    rentAmount.gt(0) && advanceAmount.gt(0)
+      ? advanceAmount.div(rentAmount)
+      : new Prisma.Decimal(0);
+  const fullAdvanceMonths = advanceRatio.floor();
+  const advanceMonths = fullAdvanceMonths.toFixed(0);
+  const advanceCreditAmount = advanceAmount.sub(
+    rentAmount.mul(fullAdvanceMonths),
+  );
+  const advanceRentCredit = advanceCreditAmount.gt(0)
+    ? formatAdvanceCredit(advanceCreditAmount, currency)
+    : '';
+  const advanceCoverage =
+    fullAdvanceMonths.gt(0)
+      ? `${advanceMonths} full ${fullAdvanceMonths.eq(1) ? 'month' : 'months'}`
+      : 'less than one full month';
+  const nextRentPaymentDate =
+    fields.advancePaid === true && advanceRatio.gt(0)
+      ? agreementDateLabel(
+          dateAfterMonths(
+            formatSnapshotDate(lease.startDate),
+            fullAdvanceMonths.toNumber(),
+          ),
+        )
+      : '';
   const agreementDepositPaid = agreementDepositWasPaid(fields);
   const paymentLabels: Record<string, string> = {
     BANK_TRANSFER: 'bank transfer',
@@ -299,8 +340,6 @@ function snapshotSections(
         `This Rental Agreement is made on ${value('agreementDate', new Date().toISOString().slice(0, 10))}.`,
         '',
         `Landlord: ${value('landlordName', 'Not provided')}`,
-        `Identification: ${value('landlordId', 'Not provided')}`,
-        `Place of issuance: ${value('landlordIdPlace', 'Not provided')}`,
         `Telephone: ${value('landlordTel', 'Not provided')}`,
         '',
         `Tenant: ${String(tenant.legalName ?? 'Not provided')}`,
@@ -325,7 +364,7 @@ function snapshotSections(
       body: [
         `Monthly rent is ${money('rentAmount', String(lease.rentAmount ?? 0))}, due on or before the ${String(lease.dueDay ?? '—')} day of each month, payable ${String(lease.paymentFrequency ?? 'monthly').toLowerCase()} by ${paymentLabels[String(fields.paymentMethod)] ?? 'the agreed method'}${fields.paymentBankName ? ` via ${String(fields.paymentBankName)}` : ''}${fields.paymentMethod !== 'CASH' && fields.paymentAccount ? ` to ${String(fields.paymentAccount)}` : ''}.`,
         fields.advancePaid === true
-          ? `Advance rent of ${money('advanceAmount')} covers ${advanceMonths} month(s) of rent, in addition to the security deposit.`
+          ? `Advance rent of ${money('advanceAmount')} covers ${advanceCoverage}${advanceRentCredit ? `, with ${advanceRentCredit} remaining as a rent credit` : ''}, in addition to the security deposit.${nextRentPaymentDate ? ` The next rent payment is due ${nextRentPaymentDate}.` : ''}`
           : '',
         agreementDepositPaid
           ? `The Tenant has paid a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} on ${value('depositPaidDate', '—')}.`
@@ -333,22 +372,28 @@ function snapshotSections(
         `The deposit is held as security for unpaid rent, utilities and damage beyond normal wear and tear. It is not the last month's rent unless both parties agree in writing. The Landlord returns it within ${value('depositReturnDays', '30')} days after the keys are returned, with a written list of any deductions.`,
       ].join('\n\n'),
     },
-    {
-      heading: 'ARTICLE 3 — Designated banking details and payment proof',
-      body: [
-        `Bank/provider: ${value('paymentBankName', 'Not provided')}`,
-        `Account/MoMo number: ${value('paymentAccount', 'Not provided')}`,
-        `Account owner: ${value('paymentAccountOwner', 'Not provided')}`,
-        `Payment reference: ${value('paymentReference', 'Not provided')}`,
-      ]
-        .join('\n\n'),
-    },
+    fields.paymentMethod === 'CASH'
+      ? {
+          heading: 'ARTICLE 3 — Cash payments and receipts',
+          body: 'Rent and other lease payments shall be paid in cash to the Landlord. The Landlord shall issue a written receipt for each payment.',
+        }
+      : {
+          heading: 'ARTICLE 3 — Designated payment details and proof',
+          body: [
+            ...(fields.paymentMethod === 'BANK_TRANSFER'
+              ? [`Bank: ${value('paymentBankName', 'Not provided')}`]
+              : []),
+            `${fields.paymentMethod === 'MOBILE_MONEY' ? 'Mobile money number' : 'Account number'}: ${value('paymentAccount', 'Not provided')}`,
+            `Account owner: ${value('paymentAccountOwner', 'Not provided')}`,
+            `Payment reference: ${value('paymentReference', 'Not provided')}`,
+          ].join('\n\n'),
+        },
     {
       heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
       body: [
         ...(utilityTerms.length || customUtilityTerms.length
           ? [...utilityTerms, ...customUtilityTerms]
-          : ['No utility responsibility was specified.']),
+          : ['No utilities are assigned to the Landlord.']),
         `Maximum occupants: ${value('maxOccupants', 'Not specified')}.`,
         typeof fields.petsAllowed === 'boolean'
           ? `Pets are ${fields.petsAllowed ? 'allowed' : 'not allowed'}.`
@@ -356,14 +401,16 @@ function snapshotSections(
         fields.subletAllowed === true
           ? "Subletting is allowed subject to the Landlord's written consent."
           : 'Subletting is not allowed.',
-        `The Landlord may inspect the property with at least ${value('inspectionNoticeHours', '48')} hours' notice, at reasonable hours. The Tenant keeps the property clean and is responsible for damage beyond normal wear and tear.`,
+        'The Tenant keeps the property clean and is responsible for damage beyond normal wear and tear.',
       ].join('\n\n'),
     },
     {
       heading: 'ARTICLE 5 — Renewal and early termination',
       body: [
-        `To renew, the Tenant must notify the Landlord in writing at least ${value('renewalNoticeDays', '30')} days before expiry. Any renewal rent increase must be agreed in writing; the planned increase is ${value('renewalIncreasePercent', '0')}%.`,
-        `A rent increase requires ${value('increaseNoticeDays', '60')} days' written notice.`,
+        `To renew, the Tenant must notify the Landlord in writing at least ${value('renewalNoticeDays', '30')} days before expiry.`,
+        ...(fields.renewalIncreasePercent != null
+          ? [`Upon renewal, the proposed monthly rent increase is ${value('renewalIncreasePercent', '0')}%, subject to written agreement.`]
+          : []),
         `The Tenant may end this Agreement early with at least ${value('tenantExitNoticeDays', '30')} days' written notice. The early-exit penalty is ${value('earlyExitPenalty', '0')}% of remaining rent.`,
         'Notices must be in writing. The parties should first try to resolve disputes through discussion or mediation before using the legal process.',
       ].join('\n\n'),
