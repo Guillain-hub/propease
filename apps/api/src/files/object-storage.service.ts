@@ -1,6 +1,8 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Logger,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -17,6 +19,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service.js';
 import type { CreateUploadDto } from './dto/create-upload.dto.js';
+import type { CreateProfileAvatarUploadDto } from './dto/create-profile-avatar-upload.dto.js';
 
 const allowedMimeTypes = new Set([
   'application/pdf',
@@ -26,9 +29,16 @@ const allowedMimeTypes = new Set([
 ]);
 const uploadUrlLifetimeSeconds = 300;
 const downloadUrlLifetimeSeconds = 300;
+const allowedAvatarMimeTypes = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+const maximumAvatarSizeBytes = 5 * 1024 * 1024;
 
 @Injectable()
 export class ObjectStorageService {
+  private readonly logger = new Logger(ObjectStorageService.name);
   private readonly client: S3Client;
 
   constructor(
@@ -455,6 +465,160 @@ export class ObjectStorageService {
         },
       });
     }
+    return { downloadUrl, expiresIn: downloadUrlLifetimeSeconds };
+  }
+
+  async createProfileAvatarUploadUrl(
+    userId: string,
+    input: CreateProfileAvatarUploadDto,
+  ): Promise<{ uploadUrl: string; expiresIn: number }> {
+    if (
+      !allowedAvatarMimeTypes.has(input.mimeType) ||
+      input.sizeBytes < 1 ||
+      input.sizeBytes > maximumAvatarSizeBytes
+    ) {
+      throw new BadRequestException(
+        'Profile pictures must be JPEG, PNG, or WebP images no larger than 5 MB',
+      );
+    }
+
+    const bucket = this.config.get<string>('S3_BUCKET');
+    if (!bucket) {
+      throw new Error(
+        'S3_BUCKET must be configured before profile picture uploads are enabled',
+      );
+    }
+
+    const storageKey = `user-avatars/${userId}/${randomUUID()}`;
+    const uploadUrl = await getSignedUrl(
+      this.client,
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: storageKey,
+        ContentType: input.mimeType,
+        ContentLength: input.sizeBytes,
+      }),
+      { expiresIn: uploadUrlLifetimeSeconds },
+    );
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        pendingProfileImageKey: storageKey,
+        pendingProfileImageSizeBytes: input.sizeBytes,
+      },
+    });
+
+    return { uploadUrl, expiresIn: uploadUrlLifetimeSeconds };
+  }
+
+  async completeProfileAvatarUpload(
+    userId: string,
+  ): Promise<{ status: 'UPLOADED' }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        profileImageKey: true,
+        pendingProfileImageKey: true,
+        pendingProfileImageSizeBytes: true,
+      },
+    });
+    const storageKey = user?.pendingProfileImageKey;
+    if (!user || !storageKey) {
+      throw new NotFoundException('Pending profile picture upload was not found');
+    }
+
+    const bucket = this.config.get<string>('S3_BUCKET');
+    if (!bucket) {
+      throw new Error(
+        'S3_BUCKET must be configured before profile pictures can be saved',
+      );
+    }
+
+    const object = await this.client.send(
+      new HeadObjectCommand({ Bucket: bucket, Key: storageKey }),
+    );
+    if (
+      !allowedAvatarMimeTypes.has(object.ContentType ?? '') ||
+      !object.ContentLength ||
+      object.ContentLength > maximumAvatarSizeBytes ||
+      object.ContentLength !== user.pendingProfileImageSizeBytes
+    ) {
+      await this.client.send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: storageKey }),
+      );
+      await this.prisma.user.updateMany({
+        where: { id: userId, pendingProfileImageKey: storageKey },
+        data: {
+          pendingProfileImageKey: null,
+          pendingProfileImageSizeBytes: null,
+        },
+      });
+      throw new BadRequestException(
+        'Uploaded profile picture must be JPEG, PNG, or WebP and no larger than 5 MB',
+      );
+    }
+
+    const updated = await this.prisma.user.updateMany({
+      where: { id: userId, pendingProfileImageKey: storageKey },
+      data: {
+        profileImageKey: storageKey,
+        pendingProfileImageKey: null,
+        pendingProfileImageSizeBytes: null,
+      },
+    });
+    if (updated.count !== 1) {
+      await this.client.send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: storageKey }),
+      );
+      throw new ConflictException(
+        'Profile picture upload was replaced by a newer upload',
+      );
+    }
+
+    if (user.profileImageKey && user.profileImageKey !== storageKey) {
+      try {
+        await this.client.send(
+          new DeleteObjectCommand({
+            Bucket: bucket,
+            Key: user.profileImageKey,
+          }),
+        );
+      } catch {
+        this.logger.warn('Could not remove the previous profile picture object');
+      }
+    }
+
+    return { status: 'UPLOADED' };
+  }
+
+  async createProfileAvatarDownloadUrl(
+    userId: string,
+  ): Promise<{ downloadUrl: string | null; expiresIn: number }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { profileImageKey: true },
+    });
+    if (!user) throw new NotFoundException('Account was not found');
+    if (!user.profileImageKey) {
+      return { downloadUrl: null, expiresIn: 0 };
+    }
+
+    const bucket = this.config.get<string>('S3_BUCKET');
+    if (!bucket) {
+      throw new Error(
+        'S3_BUCKET must be configured before profile pictures can be shown',
+      );
+    }
+
+    const downloadUrl = await getSignedUrl(
+      this.client,
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: user.profileImageKey,
+        ResponseContentDisposition: 'inline',
+      }),
+      { expiresIn: downloadUrlLifetimeSeconds },
+    );
     return { downloadUrl, expiresIn: downloadUrlLifetimeSeconds };
   }
 }

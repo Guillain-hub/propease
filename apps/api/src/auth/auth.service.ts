@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   ServiceUnavailableException,
@@ -36,6 +37,7 @@ import type { RegisterDto } from './dto/register.dto.js';
 import type { RequestPasswordResetDto } from './dto/request-password-reset.dto.js';
 import type { GoogleAuthStartDto } from './dto/google-auth-start.dto.js';
 import type { CompleteOnboardingDto } from './dto/complete-onboarding.dto.js';
+import type { CompleteInvitationSetupDto } from './dto/complete-invitation-setup.dto.js';
 import type { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { ensureTrialSubscription } from '../landlord/trial-subscription.js';
 
@@ -68,6 +70,9 @@ export interface AuthTokens {
 
 export interface AuthAccountProfile extends AuthenticatedUser {
   phone: string | null;
+  idOrPassportNumber: string | null;
+  idPlaceOfIssue: string | null;
+  pendingInvitation: boolean;
   emailVerifiedAt: Date | null;
   lastLoginAt: Date | null;
   providers: AuthProvider[];
@@ -104,6 +109,16 @@ const googleEmailFallbackErrors = new Set([
   'login_required',
 ]);
 const dummyPasswordHash = bcrypt.hash('invalid-login-timing-placeholder', 12);
+
+function recordValue(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
 
 async function addAccountAuditLogs(
   transaction: Prisma.TransactionClient,
@@ -206,7 +221,7 @@ export class AuthService {
                 ? AccountRole.MANAGER
                 : AccountRole.LANDLORD
               : null,
-            onboardingCompleted: Boolean(invitation),
+            onboardingCompleted: false,
             ...(googleIdentity ? { emailVerifiedAt: new Date() } : {}),
           },
         });
@@ -222,25 +237,7 @@ export class AuthService {
               organisationId: invitation.organisationId,
               userId: createdUser.id,
               role: invitation.role,
-              status: MembershipStatus.ACTIVE,
-              joinedAt: new Date(),
-            },
-          });
-          if (invitation.propertyIds.length) {
-            await transaction.propertyAssignment.createMany({
-              data: invitation.propertyIds.map((propertyId) => ({
-                propertyId,
-                userId: createdUser.id,
-              })),
-            });
-          }
-          await transaction.auditLog.create({
-            data: {
-              organisationId: invitation.organisationId,
-              userId: createdUser.id,
-              action: 'team.invitation_accepted',
-              entityType: 'organisation_member',
-              entityId: createdUser.id,
+              status: MembershipStatus.INVITED,
             },
           });
           return createdUser;
@@ -490,7 +487,7 @@ export class AuthService {
         if (tenants.length !== 1 || tenants[0].userId !== null) return null;
         loginUser = await transaction.user.create({
           data: {
-            name: tenants[0].legalName,
+            name: tenants[0].legalName.trim().slice(0, 160),
             email,
             passwordHash: await bcrypt.hash(
               randomBytes(48).toString('base64url'),
@@ -520,7 +517,7 @@ export class AuthService {
         data: { emailVerifiedAt: now },
       });
       return loginUser;
-    });
+    }, { maxWait: 10_000, timeout: 20_000 });
     if (!result) {
       throw new BadRequestException('The verification code is invalid or expired');
     }
@@ -1013,6 +1010,19 @@ export class AuthService {
       throw new BadRequestException('This invitation link is invalid or expired');
     }
 
+    const account = await transaction.user.findUnique({
+      where: { id: userId },
+      select: { email: true, status: true, onboardingCompleted: true },
+    });
+    if (
+      !account ||
+      account.status !== 'ACTIVE' ||
+      account.email !== email
+    ) {
+      throw new UnauthorizedException('Account is unavailable');
+    }
+    const requiresAccountSetup = !account.onboardingCompleted;
+
     const claimed = await transaction.organisationInvitation.updateMany({
       where: {
         id: invitation.id,
@@ -1035,35 +1045,44 @@ export class AuthService {
         organisationId: invitation.organisationId,
         userId,
         role: invitation.role,
-        status: MembershipStatus.ACTIVE,
-        joinedAt: new Date(),
+        status: requiresAccountSetup
+          ? MembershipStatus.INVITED
+          : MembershipStatus.ACTIVE,
+        ...(requiresAccountSetup ? {} : { joinedAt: new Date() }),
       },
       update: {
         role: invitation.role,
-        status: MembershipStatus.ACTIVE,
-        joinedAt: new Date(),
+        status: requiresAccountSetup
+          ? MembershipStatus.INVITED
+          : MembershipStatus.ACTIVE,
+        joinedAt: requiresAccountSetup ? null : new Date(),
       },
     });
-    await transaction.propertyAssignment.deleteMany({
-      where: { userId, property: { organisationId: invitation.organisationId } },
-    });
-    if (invitation.propertyIds.length) {
-      await transaction.propertyAssignment.createMany({
-        data: invitation.propertyIds.map((propertyId) => ({
-          propertyId,
+    if (!requiresAccountSetup) {
+      await transaction.propertyAssignment.deleteMany({
+        where: {
           userId,
-        })),
+          property: { organisationId: invitation.organisationId },
+        },
+      });
+      if (invitation.propertyIds.length) {
+        await transaction.propertyAssignment.createMany({
+          data: invitation.propertyIds.map((propertyId) => ({
+            propertyId,
+            userId,
+          })),
+        });
+      }
+      await transaction.auditLog.create({
+        data: {
+          organisationId: invitation.organisationId,
+          userId,
+          action: 'team.invitation_accepted',
+          entityType: 'organisation_member',
+          entityId: userId,
+        },
       });
     }
-    await transaction.auditLog.create({
-      data: {
-        organisationId: invitation.organisationId,
-        userId,
-        action: 'team.invitation_accepted',
-        entityType: 'organisation_member',
-        entityId: userId,
-      },
-    });
   }
 
   private async registerTenantFromGoogle(
@@ -1136,7 +1155,7 @@ export class AuthService {
           },
         },
       },
-      select: { id: true, userId: true },
+      select: { id: true, userId: true, legalName: true, phone: true },
     });
     if (tenants.length !== 1) {
       throw new UnauthorizedException(
@@ -1145,10 +1164,51 @@ export class AuthService {
     }
 
     const tenant = tenants[0];
+    const account = await transaction.user.findUnique({
+      where: { id: userId },
+      select: {
+        idOrPassportNumber: true,
+        idPlaceOfIssue: true,
+      },
+    });
+    const needsLeaseIdentity =
+      !account?.idOrPassportNumber?.trim() ||
+      !account.idPlaceOfIssue?.trim();
+    const latestLeaseSnapshot = needsLeaseIdentity
+      ? await transaction.leaseAgreementSnapshot.findFirst({
+          where: {
+            lease: {
+              tenancy: {
+                tenantId: tenant.id,
+                status: { in: [TenancyStatus.ACTIVE, TenancyStatus.UPCOMING] },
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { agreement: true },
+        })
+      : null;
+    const snapshot = recordValue(latestLeaseSnapshot?.agreement);
+    const lease = recordValue(snapshot.lease);
+    const leaseAgreement = recordValue(lease.agreement);
+    const leaseTenantId = nonEmptyString(leaseAgreement.tenantId);
+    const leaseTenantIdPlace = nonEmptyString(leaseAgreement.tenantIdPlace);
+    const profileData = {
+      name: tenant.legalName.trim().slice(0, 160),
+      ...(tenant.phone?.trim() ? { phone: tenant.phone.trim() } : {}),
+      ...(!account?.idOrPassportNumber?.trim() && leaseTenantId
+        ? { idOrPassportNumber: leaseTenantId }
+        : {}),
+      ...(!account?.idPlaceOfIssue?.trim() && leaseTenantIdPlace
+        ? { idPlaceOfIssue: leaseTenantIdPlace }
+        : {}),
+      role: AccountRole.TENANT,
+      onboardingCompleted: true,
+    };
     if (tenant.userId === userId) {
       await transaction.user.update({
         where: { id: userId },
-        data: { role: AccountRole.TENANT, onboardingCompleted: true },
+        data: profileData,
       });
       return;
     }
@@ -1179,7 +1239,7 @@ export class AuthService {
     }
     await transaction.user.update({
       where: { id: userId },
-      data: { role: AccountRole.TENANT, onboardingCompleted: true },
+      data: profileData,
     });
   }
 
@@ -1294,6 +1354,90 @@ export class AuthService {
     };
   }
 
+  async setupTenantPassword(
+    userId: string,
+    password: string,
+    confirmPassword: string,
+  ): Promise<{ message: string }> {
+    if (password !== confirmPassword) {
+      throw new BadRequestException('Password confirmation does not match');
+    }
+
+    const account = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        status: true,
+        passwordHash: true,
+        authProviders: { select: { provider: true } },
+        tenantProfile: {
+          select: {
+            archivedAt: true,
+            tenancies: {
+              where: {
+                status: { in: [TenancyStatus.ACTIVE, TenancyStatus.UPCOMING] },
+              },
+              select: { id: true },
+              take: 1,
+            },
+          },
+        },
+      },
+    });
+    if (
+      !account ||
+      account.status !== 'ACTIVE' ||
+      account.tenantProfile?.archivedAt ||
+      !account.tenantProfile?.tenancies.length
+    ) {
+      throw new ForbiddenException(
+        'An active tenant profile is required to set a tenant password',
+      );
+    }
+    const providers = account.authProviders.map(({ provider }) => provider);
+    if (
+      !providers.includes(AuthProvider.GOOGLE) &&
+      !providers.includes(AuthProvider.EMAIL_OTP)
+    ) {
+      throw new ForbiddenException(
+        'Sign in with Google or an email code before setting your tenant password',
+      );
+    }
+    if (providers.includes(AuthProvider.EMAIL_PASSWORD)) {
+      throw new ConflictException('A password is already set for this account');
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    await this.prisma.$transaction(async (transaction) => {
+      const updated = await transaction.user.updateMany({
+        where: {
+          id: userId,
+          status: 'ACTIVE',
+          passwordHash: account.passwordHash,
+        },
+        data: { passwordHash },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException(
+          'Tenant account setup changed before this request completed',
+        );
+      }
+      await this.upsertAuthProvider(transaction, {
+        userId,
+        provider: AuthProvider.EMAIL_PASSWORD,
+        providerEmail: account.email,
+      });
+      await addAccountAuditLogs(
+        transaction,
+        userId,
+        'account.tenant_password_set',
+      );
+    });
+
+    return { message: 'Tenant password set successfully' };
+  }
+
   async updateAccountProfile(
     userId: string,
     input: UpdateAccountProfileDto,
@@ -1301,6 +1445,8 @@ export class AuthService {
     const name = input.name.trim();
     const email = input.email.trim().toLowerCase();
     const phone = input.phone?.trim() || null;
+    const idOrPassportNumber = input.idOrPassportNumber?.trim() || null;
+    const idPlaceOfIssue = input.idPlaceOfIssue?.trim() || null;
 
     try {
       await this.prisma.$transaction(async (transaction) => {
@@ -1310,6 +1456,23 @@ export class AuthService {
             name,
             email,
             ...(input.phone !== undefined ? { phone } : {}),
+            ...(input.idOrPassportNumber !== undefined
+              ? { idOrPassportNumber }
+              : {}),
+            ...(input.idPlaceOfIssue !== undefined ? { idPlaceOfIssue } : {}),
+          },
+        });
+        await transaction.organisation.updateMany({
+          where: { ownerUserId: userId, type: OrganisationType.LANDLORD },
+          data: {
+            landlordLegalName: name,
+            ...(input.phone !== undefined ? { landlordTel: phone } : {}),
+            ...(input.idOrPassportNumber !== undefined
+              ? { landlordId: idOrPassportNumber }
+              : {}),
+            ...(input.idPlaceOfIssue !== undefined
+              ? { landlordIdPlace: idPlaceOfIssue }
+              : {}),
           },
         });
         await transaction.userAuthProvider.updateMany({
@@ -1325,6 +1488,10 @@ export class AuthService {
               'name',
               'email',
               ...(input.phone !== undefined ? ['phone'] : []),
+              ...(input.idOrPassportNumber !== undefined
+                ? ['idOrPassportNumber']
+                : []),
+              ...(input.idPlaceOfIssue !== undefined ? ['idPlaceOfIssue'] : []),
             ],
           },
         );
@@ -1530,6 +1697,113 @@ export class AuthService {
     });
   }
 
+  async completeInvitationSetup(
+    userId: string,
+    input: CompleteInvitationSetupDto,
+  ): Promise<{ user: AuthAccountProfile }> {
+    if (input.newPassword !== input.confirmPassword) {
+      throw new BadRequestException('Password confirmation does not match');
+    }
+
+    const passwordHash = await bcrypt.hash(input.newPassword, 12);
+    await this.prisma.$transaction(async (transaction) => {
+      const account = await transaction.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          email: true,
+          status: true,
+          onboardingCompleted: true,
+        },
+      });
+      if (!account || account.status !== 'ACTIVE') {
+        throw new UnauthorizedException('Account is unavailable');
+      }
+
+      const pendingMemberships =
+        await transaction.organisationMember.findMany({
+          where: { userId, status: MembershipStatus.INVITED },
+          select: { organisationId: true },
+        });
+      if (!pendingMemberships.length) {
+        throw new BadRequestException(
+          'No pending workspace invitation needs account setup',
+        );
+      }
+      if (account.onboardingCompleted) {
+        throw new BadRequestException('Account setup has already been completed');
+      }
+
+      const updatedAccount = await transaction.user.updateMany({
+        where: {
+          id: userId,
+          status: 'ACTIVE',
+          onboardingCompleted: false,
+        },
+        data: {
+          name: input.name.trim(),
+          phone: input.telephone.trim(),
+          passwordHash,
+          onboardingCompleted: true,
+        },
+      });
+      if (updatedAccount.count !== 1) {
+        throw new ConflictException(
+          'Account setup was already completed. Sign in again to continue.',
+        );
+      }
+
+      for (const { organisationId } of pendingMemberships) {
+        const invitation =
+          await transaction.organisationInvitation.findFirst({
+            where: {
+              organisationId,
+              email: account.email,
+              acceptedAt: { not: null },
+            },
+            orderBy: { acceptedAt: 'desc' },
+            select: { propertyIds: true },
+          });
+        const activated = await transaction.organisationMember.updateMany({
+          where: {
+            organisationId,
+            userId,
+            status: MembershipStatus.INVITED,
+          },
+          data: {
+            status: MembershipStatus.ACTIVE,
+            joinedAt: new Date(),
+          },
+        });
+        if (activated.count !== 1) {
+          throw new ConflictException(
+            'The workspace invitation was already accepted',
+          );
+        }
+
+        if (invitation?.propertyIds.length) {
+          await transaction.propertyAssignment.createMany({
+            data: invitation.propertyIds.map((propertyId) => ({
+              propertyId,
+              userId,
+            })),
+          });
+        }
+        await transaction.auditLog.create({
+          data: {
+            organisationId,
+            userId,
+            action: 'team.invitation_accepted',
+            entityType: 'organisation_member',
+            entityId: userId,
+          },
+        });
+      }
+    });
+
+    return { user: await this.getUser(userId) };
+  }
+
   async completeOnboarding(
     userId: string,
     input: CompleteOnboardingDto,
@@ -1552,6 +1826,16 @@ export class AuthService {
     }
 
     await this.prisma.$transaction(async (transaction) => {
+      const pendingInvitation = await transaction.organisationMember.findFirst({
+        where: { userId, status: MembershipStatus.INVITED },
+        select: { organisationId: true },
+      });
+      if (pendingInvitation) {
+        throw new BadRequestException(
+          'Complete your invitation account setup before creating a workspace',
+        );
+      }
+
       const updateResult = await transaction.user.updateMany({
         where: {
           id: userId,
@@ -1568,6 +1852,12 @@ export class AuthService {
               }
             : {}),
           phone: input.telephone.trim(),
+          ...(input.accountType === 'landlord'
+            ? {
+                idOrPassportNumber: input.idOrPassportNumber!.trim(),
+                idPlaceOfIssue: input.idPlaceOfIssue!.trim(),
+              }
+            : {}),
           role: AccountRole.LANDLORD,
           onboardingCompleted: true,
         },
@@ -1601,17 +1891,37 @@ export class AuthService {
           currency: input.currency,
           landlordLegalName:
             input.accountType === 'landlord'
-              ? input.legalLandlordName!.trim()
+              ? input.legalLandlordName?.trim() || null
               : null,
           landlordId:
             input.accountType === 'landlord'
-              ? input.idOrPassportNumber!.trim()
+              ? input.idOrPassportNumber?.trim() || null
               : null,
           landlordIdPlace:
             input.accountType === 'landlord'
-              ? input.idPlaceOfIssue!.trim()
+              ? input.idPlaceOfIssue?.trim() || null
               : null,
           landlordTel: input.telephone.trim(),
+          landlordApprovalEmail:
+            input.accountType === 'landlord'
+              ? input.landlordApprovalEmail?.trim() || account.email
+              : null,
+          landlordPaymentMethod:
+            input.accountType === 'landlord'
+              ? input.landlordPaymentMethod ?? null
+              : null,
+          landlordBankName:
+            input.accountType === 'landlord'
+              ? input.landlordBankName?.trim() || null
+              : null,
+          landlordBankAccount:
+            input.accountType === 'landlord'
+              ? input.landlordBankAccount?.trim() || null
+              : null,
+          landlordBankAccountOwner:
+            input.accountType === 'landlord'
+              ? input.landlordBankAccountOwner?.trim() || null
+              : null,
           members: {
             create: {
               userId,
@@ -1637,6 +1947,8 @@ export class AuthService {
         name: true,
         email: true,
         phone: true,
+        idOrPassportNumber: true,
+        idPlaceOfIssue: true,
         role: true,
         onboardingCompleted: true,
         status: true,
@@ -1644,10 +1956,13 @@ export class AuthService {
         lastLoginAt: true,
         authProviders: { select: { provider: true } },
         memberships: {
-          where: { status: MembershipStatus.ACTIVE },
+          where: {
+            status: { in: [MembershipStatus.ACTIVE, MembershipStatus.INVITED] },
+          },
           select: {
             organisationId: true,
             role: true,
+            status: true,
             organisation: {
               select: { name: true, type: true, country: true, currency: true },
             },
@@ -1674,7 +1989,10 @@ export class AuthService {
       throw new UnauthorizedException('Account is unavailable');
     }
 
-    const memberships = user.memberships.map((membership) => ({
+    const activeMemberships = user.memberships.filter(
+      (membership) => membership.status === MembershipStatus.ACTIVE,
+    );
+    const memberships = activeMemberships.map((membership) => ({
       organisationId: membership.organisationId,
       organisationName: membership.organisation.name,
       organisationType: membership.organisation.type,
@@ -1700,8 +2018,15 @@ export class AuthService {
       name: user.name,
       email: user.email,
       phone: user.phone,
+      idOrPassportNumber: user.idOrPassportNumber,
+      idPlaceOfIssue: user.idPlaceOfIssue,
       role: user.role,
       onboardingCompleted: user.onboardingCompleted,
+      pendingInvitation:
+        !user.onboardingCompleted &&
+        user.memberships.some(
+          (membership) => membership.status === MembershipStatus.INVITED,
+        ),
       emailVerifiedAt: user.emailVerifiedAt,
       lastLoginAt: user.lastLoginAt,
       providers: user.authProviders.map(({ provider }) => provider),

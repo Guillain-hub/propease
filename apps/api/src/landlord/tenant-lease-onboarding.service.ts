@@ -7,6 +7,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -25,11 +26,15 @@ import { PrismaService } from '../database/prisma.service.js';
 import { EmailService } from '../email/email.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { createTenantLeaseOfferEmail } from '../email/tenant-lease-offer-email.js';
+import { createTenantLeaseActivationEmail } from '../email/tenant-lease-activation-email.js';
 import { PdfService } from '../documents/pdf.service.js';
+import { leaseAgreementDocumentDataFromSnapshot } from '../documents/lease-agreement-document-data.js';
+import type { LeaseAgreementDocumentData } from '../documents/lease-agreement-document-data.js';
 import { TenantMaintenanceService } from './tenant-maintenance.service.js';
 import { ensureLeaseInspection } from './inspection-lifecycle.js';
 import { notifyLeaseInspectionCreated } from './inspection-notifications.js';
 import { assertWholeFrancsIfRwf } from './financial-amount.js';
+import { DocuSignService } from './docusign.service.js';
 import {
   CreateTenantLeaseAmendmentInput,
   CreateTenantLeaseOnboardingInput,
@@ -45,12 +50,6 @@ const reviewManagers = new Set<MembershipRole>([
   MembershipRole.ACCOUNTANT,
 ]);
 const tokenLifetimeMs = 7 * 24 * 60 * 60 * 1000;
-const leasePdfOptions = {
-  fontFamily: 'Times',
-  titleFontSize: 24,
-  headingFontSize: 14,
-  bodyFontSize: 12,
-} as const;
 
 function assertCanManage(role?: MembershipRole): void {
   if (!role || !reviewManagers.has(role)) {
@@ -144,6 +143,12 @@ function dashboardUrl(config: ConfigService, path = '/dashboard'): string {
   return new URL(path, base).toString();
 }
 
+function tenantSignInUrl(config: ConfigService, email: string): string {
+  const url = new URL(dashboardUrl(config, '/tenant-login'));
+  url.searchParams.set('email', email);
+  return url.toString();
+}
+
 function snapshotJson(value: Prisma.JsonValue): Record<string, unknown> {
   if (!value || Array.isArray(value) || typeof value !== 'object') {
     throw new ConflictException(
@@ -155,7 +160,12 @@ function snapshotJson(value: Prisma.JsonValue): Record<string, unknown> {
 
 function snapshotSignature(
   value: Prisma.JsonValue,
-): { name: string; signedAt: Date } | undefined {
+): {
+  name: string;
+  signedAt: Date;
+  provider?: string;
+  envelopeId?: string;
+} | undefined {
   const execution = snapshotJson(value).execution;
   if (!execution || typeof execution !== 'object' || Array.isArray(execution)) {
     return undefined;
@@ -167,242 +177,16 @@ function snapshotSignature(
   const signedAt = new Date(record.tenantSignedAt);
   return Number.isNaN(signedAt.getTime())
     ? undefined
-    : { name: record.tenantSignatureName, signedAt };
-}
-
-function formatSnapshotDate(value: unknown): string {
-  return typeof value === 'string' ? value.slice(0, 10) : '';
-}
-
-function formatMoney(value: unknown, currency: string): string {
-  const amount = Number(value);
-  return Number.isFinite(amount)
-    ? `${currency} ${amount.toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-    : `${currency} 0.00`;
-}
-
-function termMonths(startValue: unknown, endValue: unknown): number {
-  const start = formatSnapshotDate(startValue);
-  const end = formatSnapshotDate(endValue);
-  if (!start || !end) return 0;
-  const startDate = new Date(`${start}T00:00:00.000Z`);
-  const endDate = new Date(`${end}T00:00:00.000Z`);
-  return Math.max(
-    0,
-    (endDate.getUTCFullYear() - startDate.getUTCFullYear()) * 12 +
-      endDate.getUTCMonth() -
-      startDate.getUTCMonth() +
-      (endDate.getUTCDate() >= startDate.getUTCDate() ? 1 : 0),
-  );
-}
-
-function snapshotSections(
-  agreement: Record<string, unknown>,
-  signature?: { name: string; signedAt: Date },
-) {
-  const tenant =
-    agreement.tenant && typeof agreement.tenant === 'object'
-      ? (agreement.tenant as Record<string, unknown>)
-      : {};
-  const property =
-    agreement.property && typeof agreement.property === 'object'
-      ? (agreement.property as Record<string, unknown>)
-      : {};
-  const rentalSpace =
-    agreement.rentalSpace && typeof agreement.rentalSpace === 'object'
-      ? (agreement.rentalSpace as Record<string, unknown>)
-      : {};
-  const lease =
-    agreement.lease && typeof agreement.lease === 'object'
-      ? (agreement.lease as Record<string, unknown>)
-      : {};
-  const fields =
-    lease.agreement && typeof lease.agreement === 'object'
-      ? (lease.agreement as Record<string, unknown>)
-      : {};
-  const utilities =
-    fields.utilities && typeof fields.utilities === 'object'
-      ? (fields.utilities as Record<string, unknown>)
-      : {};
-  const currency =
-    typeof fields.currency === 'string' ? fields.currency : 'RWF';
-  const value = (key: string, fallback: string) =>
-    typeof fields[key] === 'string' || typeof fields[key] === 'number'
-      ? String(fields[key])
-      : fallback;
-  const money = (key: string, fallback = '0') =>
-    formatMoney(fields[key] ?? fallback, currency);
-  const payerNames: Record<string, string> = {
-    LANDLORD: 'Landlord',
-    TENANT: 'Tenant',
-    NOT_APPLICABLE: 'Not applicable',
-  };
-  const utilityNames: Record<string, string> = {
-    water: 'Water',
-    garbage: 'Garbage collection',
-    electricity: 'Electricity',
-    security: 'Security',
-    internet: 'Internet',
-    cookingGas: 'Cooking gas',
-    serviceCharges: 'Service charges',
-  };
-  const utilityTerms = Object.entries(utilityNames)
-    .filter(([key]) => ['LANDLORD', 'TENANT'].includes(String(utilities[key])))
-    .map(
-      ([key, label]) =>
-        `${label}: ${payerNames[String(utilities[key])] ?? 'Not specified'}`,
-    );
-  const customUtilityTerms = Array.isArray(fields.customUtilities)
-    ? fields.customUtilities
-        .filter(
-          (utility): utility is Record<string, unknown> =>
-            utility !== null && typeof utility === 'object',
-        )
-        .map((utility) => {
-          const name =
-            typeof utility.name === 'string' ? utility.name : 'Utility';
-          const payer =
-            typeof utility.payer === 'string' ? utility.payer : '';
-          return `${name}: ${payerNames[payer] ?? 'Not specified'}`;
-        })
-    : [];
-  const leaseMonths = termMonths(lease.startDate, lease.endDate);
-  const rentAmount = Number(lease.rentAmount);
-  const advanceAmount = Number(fields.advanceAmount);
-  const advanceMonths =
-    rentAmount > 0 && advanceAmount > 0
-      ? (advanceAmount / rentAmount).toFixed(2)
-      : '0';
-  const agreementDepositPaid = agreementDepositWasPaid(fields);
-  const paymentLabels: Record<string, string> = {
-    BANK_TRANSFER: 'bank transfer',
-    MOBILE_MONEY: 'mobile money',
-    CASH: 'cash',
-  };
-  const terms =
-    lease.terms && typeof lease.terms === 'object'
-      ? (lease.terms as Record<string, unknown>)
-      : {};
-  const additionalTerms =
-    typeof terms.additionalTerms === 'string'
-      ? terms.additionalTerms
-      : typeof terms.terms === 'string'
-        ? terms.terms
-        : '';
-  const startDate = formatSnapshotDate(lease.startDate);
-  const endDate = formatSnapshotDate(lease.endDate);
-
-  return [
-    {
-      heading: 'Agreement and parties',
-      body: [
-        `This Rental Agreement is made on ${value('agreementDate', new Date().toISOString().slice(0, 10))}.`,
-        '',
-        `Landlord: ${value('landlordName', 'Not provided')}`,
-        `Identification: ${value('landlordId', 'Not provided')}`,
-        `Place of issuance: ${value('landlordIdPlace', 'Not provided')}`,
-        `Telephone: ${value('landlordTel', 'Not provided')}`,
-        '',
-        `Tenant: ${String(tenant.legalName ?? 'Not provided')}`,
-        `Identification: ${value('tenantId', 'Not provided')}`,
-        `Place of issuance: ${value('tenantIdPlace', 'Not provided')}`,
-        `Telephone: ${String(tenant.phone ?? 'Not provided')}`,
-        '',
-        `Property: ${String(property.name ?? '')}`,
-        `Rental space: ${String(rentalSpace.label ?? 'Entire property')}`,
-        `Property address: ${String(property.address ?? 'Not provided')}`,
-      ].join('\n'),
-    },
-    {
-      heading: 'ARTICLE 1 — Fixed lease term',
-      body: [
-        `This Agreement runs from ${startDate} to ${endDate} (${leaseMonths} months).`,
-        'The rent is fixed for the full agreed term unless both parties agree to a written amendment.',
-      ].join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 2 — Rent, deposit and move-in payment',
-      body: [
-        `Monthly rent is ${money('rentAmount', String(lease.rentAmount ?? 0))}, due on or before the ${String(lease.dueDay ?? '—')} day of each month, payable ${String(lease.paymentFrequency ?? 'monthly').toLowerCase()} by ${paymentLabels[String(fields.paymentMethod)] ?? 'the agreed method'}${fields.paymentBankName ? ` via ${String(fields.paymentBankName)}` : ''}${fields.paymentMethod !== 'CASH' && fields.paymentAccount ? ` to ${String(fields.paymentAccount)}` : ''}.`,
-        fields.advancePaid === true
-          ? `Advance rent of ${money('advanceAmount')} covers ${advanceMonths} month(s) of rent, in addition to the security deposit.`
-          : '',
-        agreementDepositPaid
-          ? `The Tenant has paid a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} on ${value('depositPaidDate', '—')}.`
-          : `The Tenant must pay a security deposit of ${money('depositAmount', String(lease.depositAmount ?? 0))} before taking possession.`,
-        `The deposit is held as security for unpaid rent, utilities and damage beyond normal wear and tear. It is not the last month's rent unless both parties agree in writing. The Landlord returns it within ${value('depositReturnDays', '30')} days after the keys are returned, with a written list of any deductions.`,
-      ].join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 3 — Designated banking details and payment proof',
-      body: [
-        `Bank/provider: ${value('paymentBankName', 'Not provided')}`,
-        `Account/MoMo number: ${value('paymentAccount', 'Not provided')}`,
-        `Account owner: ${value('paymentAccountOwner', 'Not provided')}`,
-        `Payment reference: ${value('paymentReference', 'Not provided')}`,
-      ]
-        .join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
-      body: [
-        ...(utilityTerms.length || customUtilityTerms.length
-          ? [...utilityTerms, ...customUtilityTerms]
-          : ['No utility responsibility was specified.']),
-        `Maximum occupants: ${value('maxOccupants', 'Not specified')}.`,
-        typeof fields.petsAllowed === 'boolean'
-          ? `Pets are ${fields.petsAllowed ? 'allowed' : 'not allowed'}.`
-          : 'Pets: Not specified.',
-        fields.subletAllowed === true
-          ? "Subletting is allowed subject to the Landlord's written consent."
-          : 'Subletting is not allowed.',
-        `The Landlord may inspect the property with at least ${value('inspectionNoticeHours', '48')} hours' notice, at reasonable hours. The Tenant keeps the property clean and is responsible for damage beyond normal wear and tear.`,
-      ].join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 5 — Renewal and early termination',
-      body: [
-        `To renew, the Tenant must notify the Landlord in writing at least ${value('renewalNoticeDays', '30')} days before expiry. Any renewal rent increase must be agreed in writing; the planned increase is ${value('renewalIncreasePercent', '0')}%.`,
-        `A rent increase requires ${value('increaseNoticeDays', '60')} days' written notice.`,
-        `The Tenant may end this Agreement early with at least ${value('tenantExitNoticeDays', '30')} days' written notice. The early-exit penalty is ${value('earlyExitPenalty', '0')}% of remaining rent.`,
-        'Notices must be in writing. The parties should first try to resolve disputes through discussion or mediation before using the legal process.',
-      ].join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 6 — Move-in inspection report and special conditions',
-      body: [
-        'At move-in, both parties record the property condition in writing, with photographs where practical. The Tenant returns it in the same condition, apart from normal wear and tear.',
-        value('specialConditions', additionalTerms || 'No additional conditions were specified.'),
-      ]
-        .join('\n\n'),
-    },
-    {
-      heading: 'ARTICLE 7 — Execution and electronic signatures',
-      body: [
-        'This Agreement is governed by the laws of the Republic of Rwanda. It is the full agreement between the parties; changes must be in writing and signed by both parties.',
-        'By signing below, both parties agree to the terms of this Agreement.',
-        `Landlord: ${value('landlordName', 'Not provided')} — Signature: ______________________________`,
-        'Date: ____________________',
-        `Tenant: ${String(tenant.legalName ?? 'Not provided')} — Signature: ${signature ? signature.name : '______________________________'}`,
-        `Date: ${signature ? signature.signedAt.toISOString().slice(0, 10) : '____________________'}`,
-        ...(fields.witnessRequired === true
-          ? [
-              'Witness 1: __________________________ Signature: __________________________ Date: __________',
-              'Witness 2: __________________________ Signature: __________________________ Date: __________',
-            ]
-          : []),
-        signature
-          ? 'Tenant signature captured electronically through PropEase after affirmative consent.'
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    },
-    {
-      heading: 'Legal review notice',
-      body: 'This agreement is a draft template for review. Have a qualified Rwandan lawyer or notary review and approve the wording and signing process before relying on it. PropEase does not provide legal advice or guarantee the enforceability of an electronic signature.',
-    },
-  ];
+    : {
+        name: record.tenantSignatureName,
+        signedAt,
+        ...(typeof record.signatureProvider === 'string'
+          ? { provider: record.signatureProvider }
+          : {}),
+        ...(typeof record.docusignEnvelopeId === 'string'
+          ? { envelopeId: record.docusignEnvelopeId }
+          : {}),
+      };
 }
 
 @Injectable()
@@ -416,6 +200,7 @@ export class TenantLeaseOnboardingService {
     private readonly pdf: PdfService,
     @Optional() private readonly tenantMaintenance?: TenantMaintenanceService,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly docusign?: DocuSignService,
   ) {}
 
   async create(
@@ -753,8 +538,6 @@ export class TenantLeaseOnboardingService {
       expiresAt,
       created.emailOffer,
     );
-    const maintenanceAccessSent =
-      await this.tenantMaintenance?.issueAccessForTenancy(created.tenancyId) ?? false;
     return {
       tenantId: created.tenantId,
       tenancyId: created.tenancyId,
@@ -763,7 +546,6 @@ export class TenantLeaseOnboardingService {
       status: created.status,
       expiresAt: created.expiresAt,
       emailSent,
-      maintenanceAccessSent,
     };
   }
 
@@ -955,7 +737,7 @@ export class TenantLeaseOnboardingService {
     managerUserId: string,
     role: MembershipRole | undefined,
     input: CreateTenantLeaseOnboardingInput,
-  ): Promise<Buffer> {
+  ): Promise<LeaseAgreementDocumentData> {
     assertCanManage(role);
     validateAgreementFields(input.lease.agreement, input.tenant.phone);
     const property = await this.prisma.property.findFirst({
@@ -1012,11 +794,7 @@ export class TenantLeaseOnboardingService {
       agreementFields: input.lease.agreement,
       version: 1,
     });
-    return this.pdf.renderDocument(
-      'Residential Rental Agreement — Draft Preview',
-      snapshotSections(agreement),
-      leasePdfOptions,
-    );
+    return leaseAgreementDocumentDataFromSnapshot(agreement);
   }
 
   async getPublicReview(token: string) {
@@ -1026,6 +804,7 @@ export class TenantLeaseOnboardingService {
       status: onboarding.lease.status,
       response: onboarding.responseAction,
       responseAt: onboarding.responseAt,
+      docusignStatus: onboarding.docusignStatus,
       tenantSignatureName: signature?.name ?? null,
       tenantSignedAt: signature?.signedAt ?? null,
       expiresAt: onboarding.expiresAt,
@@ -1036,13 +815,22 @@ export class TenantLeaseOnboardingService {
 
   async getPublicDocument(token: string): Promise<Buffer> {
     const { snapshot } = await this.loadReview(token);
-    return this.pdf.renderDocument(
-      `Lease agreement — version ${snapshot.version}`,
-      snapshotSections(
-        snapshotJson(snapshot.agreement),
-        snapshotSignature(snapshot.agreement),
-      ),
-      leasePdfOptions,
+    const signature = snapshotSignature(snapshot.agreement);
+    if (signature?.provider === 'DOCUSIGN') {
+      if (!signature.envelopeId) {
+        throw new ConflictException(
+          'The DocuSign envelope ID is missing from this signed lease',
+        );
+      }
+      if (!this.docusign) {
+        throw new ServiceUnavailableException(
+          'DocuSign signed-document access is unavailable',
+        );
+      }
+      return this.docusign.getCompletedDocument(signature.envelopeId);
+    }
+    return this.pdf.renderLeaseAgreement(
+      leaseAgreementDocumentDataFromSnapshot(snapshotJson(snapshot.agreement)),
     );
   }
 
@@ -1089,19 +877,30 @@ export class TenantLeaseOnboardingService {
     if (!signature) {
       throw new ConflictException('No tenant signature is available for this lease');
     }
-    return this.pdf.renderDocument(
-      `Signed lease agreement — version ${snapshot.version}`,
-      snapshotSections(snapshotJson(snapshot.agreement), signature),
-      leasePdfOptions,
+    if (signature.provider === 'DOCUSIGN') {
+      if (!signature.envelopeId) {
+        throw new ConflictException(
+          'The DocuSign envelope ID is missing from this signed lease',
+        );
+      }
+      if (!this.docusign) {
+        throw new ServiceUnavailableException(
+          'DocuSign signed-document access is unavailable',
+        );
+      }
+      return this.docusign.getCompletedDocument(signature.envelopeId);
+    }
+    return this.pdf.renderLeaseAgreement(
+      leaseAgreementDocumentDataFromSnapshot(snapshotJson(snapshot.agreement)),
     );
   }
 
-  async getManagerAgreementDocument(
+  async getManagerAgreementData(
     organisationId: string,
     managerUserId: string,
     role: MembershipRole | undefined,
     leaseId: string,
-  ): Promise<Buffer> {
+  ) {
     assertCanManage(role);
     const onboarding = await this.prisma.tenantLeaseOnboarding.findFirst({
       where: {
@@ -1128,17 +927,301 @@ export class TenantLeaseOnboardingService {
     if (!snapshot) {
       throw new ConflictException('No generated agreement is available for this lease');
     }
-    return this.pdf.renderDocument(
-      `${snapshotSignature(snapshot.agreement) ? 'Signed lease agreement' : 'Lease agreement'} — version ${snapshot.version}`,
-      snapshotSections(
-        snapshotJson(snapshot.agreement),
-        snapshotSignature(snapshot.agreement),
-      ),
-      leasePdfOptions,
+    return leaseAgreementDocumentDataFromSnapshot(
+      snapshotJson(snapshot.agreement),
     );
   }
 
+  async startDocuSignSigning(token: string): Promise<{ signingUrl: string }> {
+    const { onboarding, snapshot } = await this.loadReview(token);
+    if (
+      onboarding.responseAt ||
+      onboarding.lease.status !== LeaseStatus.PENDING_TENANT_REVIEW
+    ) {
+      throw new ConflictException('This lease offer is no longer open for signing');
+    }
+    if (!this.docusign?.isConfigured()) {
+      throw new ServiceUnavailableException(
+        'DocuSign signing is not configured. Add the DocuSign server settings before signing.',
+      );
+    }
+    const tenantEmail = onboarding.lease.tenancy.tenant.email?.trim();
+    if (!tenantEmail) {
+      throw new ConflictException(
+        'The tenant needs a valid email address before DocuSign signing can start.',
+      );
+    }
+
+    let envelopeId = onboarding.docusignEnvelopeId;
+    let docusignStatus = onboarding.docusignStatus?.toLowerCase() ?? null;
+    if (docusignStatus === 'creating') {
+      throw new ConflictException(
+        'DocuSign signing is being prepared. Please try again shortly.',
+      );
+    }
+    if (['completed', 'declined', 'voided'].includes(docusignStatus ?? '')) {
+      throw new ConflictException(
+        'This DocuSign envelope is no longer available to sign. Refresh the lease review.',
+      );
+    }
+
+    if (!envelopeId) {
+      const claimed = await this.prisma.tenantLeaseOnboarding.updateMany({
+        where: {
+          id: onboarding.id,
+          tokenHash: tokenHash(token),
+          expiresAt: { gt: new Date() },
+          responseAt: null,
+          docusignEnvelopeId: null,
+          docusignStatus: null,
+        },
+        data: {
+          docusignStatus: 'creating',
+          docusignStatusUpdatedAt: new Date(),
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new ConflictException(
+          'DocuSign signing is already being prepared. Refresh the lease review.',
+        );
+      }
+
+      try {
+        const document = await this.pdf.renderLeaseAgreement(
+          leaseAgreementDocumentDataFromSnapshot(
+            snapshotJson(snapshot.agreement),
+          ),
+          { docusignAnchor: true },
+        );
+        envelopeId = await this.docusign.createEnvelope({
+          onboardingId: onboarding.id,
+          transactionId: `${onboarding.id}-${snapshot.version}`,
+          document,
+          tenantName: onboarding.lease.tenancy.tenant.legalName,
+          tenantEmail,
+        });
+        const persisted = await this.prisma.tenantLeaseOnboarding.updateMany({
+          where: {
+            id: onboarding.id,
+            docusignStatus: 'creating',
+            responseAt: null,
+          },
+          data: {
+            docusignEnvelopeId: envelopeId,
+            docusignStatus: 'sent',
+            docusignStatusUpdatedAt: new Date(),
+          },
+        });
+        if (persisted.count !== 1) {
+          throw new ConflictException(
+            'The lease changed while DocuSign signing was being prepared',
+          );
+        }
+        docusignStatus = 'sent';
+      } catch (error) {
+        if (envelopeId) {
+          try {
+            await this.docusign.voidEnvelope(
+              envelopeId,
+              'PropEase could not save the signing session.',
+            );
+          } catch (cleanupError) {
+            this.logger.error(
+              `Failed to void an unsaved DocuSign envelope for onboarding ${onboarding.id}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+            );
+            throw new ServiceUnavailableException(
+              'DocuSign could not save the signing session. Contact your property manager before trying again.',
+            );
+          }
+        }
+        await this.prisma.tenantLeaseOnboarding.updateMany({
+          where: { id: onboarding.id, docusignStatus: 'creating' },
+          data: {
+            docusignEnvelopeId: null,
+            docusignStatus: null,
+            docusignStatusUpdatedAt: new Date(),
+          },
+        });
+        throw error;
+      }
+    }
+
+    const returnUrl = new URL(reviewUrl(this.config, token));
+    returnUrl.searchParams.set('docusign', 'completed');
+    const signingUrl = await this.docusign.createRecipientView({
+      envelopeId,
+      onboardingId: onboarding.id,
+      tenantName: onboarding.lease.tenancy.tenant.legalName,
+      tenantEmail,
+      returnUrl: returnUrl.toString(),
+    });
+    return { signingUrl };
+  }
+
+  async completeDocuSignSigning(token: string) {
+    const { onboarding, snapshot } = await this.loadReview(token);
+    if (!onboarding.docusignEnvelopeId || !this.docusign?.isConfigured()) {
+      throw new ConflictException('No DocuSign signing session is available');
+    }
+    if (
+      onboarding.responseAction === TenantLeaseReviewAction.ACCEPTED &&
+      onboarding.responseAt
+    ) {
+      const signature = snapshotSignature(snapshot.agreement);
+      return {
+        leaseId: onboarding.leaseId,
+        status: onboarding.lease.status,
+        response: onboarding.responseAction,
+        responseAt: onboarding.responseAt,
+        tenantSignatureName: signature?.name ?? null,
+        tenantSignedAt: signature?.signedAt ?? null,
+      };
+    }
+
+    const status = await this.docusign.getEnvelopeStatus(
+      onboarding.docusignEnvelopeId,
+    );
+    if (status !== 'completed') {
+      throw new ConflictException(
+        'DocuSign has not confirmed that the lease was signed yet.',
+      );
+    }
+    const recipient = await this.docusign.getCompletedRecipient(
+      onboarding.docusignEnvelopeId,
+      onboarding.id,
+    );
+    const tenant = onboarding.lease.tenancy.tenant;
+    const tenantEmail = tenant.email?.trim();
+    if (!tenantEmail) {
+      throw new ConflictException(
+        'The tenant email on this lease is missing and cannot be verified.',
+      );
+    }
+    if (
+      recipient.email.trim().toLocaleLowerCase() !==
+        tenantEmail.toLocaleLowerCase() ||
+      recipient.name.trim().toLocaleLowerCase() !==
+        tenant.legalName.trim().toLocaleLowerCase()
+    ) {
+      throw new ConflictException(
+        'The completed DocuSign signature does not match the tenant named on this lease.',
+      );
+    }
+    await this.prisma.tenantLeaseOnboarding.updateMany({
+      where: { id: onboarding.id, docusignEnvelopeId: onboarding.docusignEnvelopeId },
+      data: {
+        docusignStatus: 'completed',
+        docusignStatusUpdatedAt: new Date(),
+      },
+    });
+    return this.recordResponse(
+      token,
+      {
+        response: TenantLeaseReviewAction.ACCEPTED,
+      },
+      {
+        provider: 'DOCUSIGN',
+        envelopeId: onboarding.docusignEnvelopeId,
+        name: recipient.name,
+        signedAt: recipient.signedAt,
+      },
+    );
+  }
+
+  async handleDocuSignConnect(
+    rawBody: Buffer | undefined,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<{ received: true; matched: boolean }> {
+    if (!rawBody?.length || !this.docusign?.verifyConnectSignature(rawBody, headers)) {
+      throw new ForbiddenException('DocuSign webhook signature is invalid');
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      throw new BadRequestException('DocuSign webhook payload is invalid JSON');
+    }
+    const root = payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload as Record<string, unknown>
+      : null;
+    const data =
+      root?.data && typeof root.data === 'object' && !Array.isArray(root.data)
+        ? root.data as Record<string, unknown>
+        : null;
+    const summary =
+      data?.envelopeSummary &&
+      typeof data.envelopeSummary === 'object' &&
+      !Array.isArray(data.envelopeSummary)
+        ? data.envelopeSummary as Record<string, unknown>
+        : null;
+    const envelopeId =
+      typeof root?.envelopeId === 'string'
+        ? root.envelopeId
+        : typeof data?.envelopeId === 'string'
+          ? data.envelopeId
+          : typeof summary?.envelopeId === 'string'
+            ? summary.envelopeId
+            : null;
+    const rawEnvelopeStatus =
+      typeof root?.status === 'string'
+        ? root.status
+        : typeof summary?.status === 'string'
+          ? summary.status
+          : typeof data?.status === 'string'
+            ? data.status
+            : null;
+    if (!envelopeId || !rawEnvelopeStatus) {
+      throw new BadRequestException(
+        'DocuSign webhook is missing its envelope ID or status',
+      );
+    }
+    const envelopeStatus = rawEnvelopeStatus
+      .toLowerCase()
+      .replace(/^envelope[_ -]?/, '');
+
+    const onboarding = await this.prisma.tenantLeaseOnboarding.findUnique({
+      where: { docusignEnvelopeId: envelopeId },
+      select: { id: true, docusignStatus: true },
+    });
+    if (!onboarding) {
+      this.logger.warn(`Ignoring DocuSign event for an unknown envelope`);
+      return { received: true, matched: false };
+    }
+    if (
+      !['completed', 'declined', 'voided'].includes(
+        onboarding.docusignStatus?.toLowerCase() ?? '',
+      )
+    ) {
+      await this.prisma.tenantLeaseOnboarding.update({
+        where: { id: onboarding.id },
+        data: {
+          docusignStatus: envelopeStatus.toLowerCase().slice(0, 32),
+          docusignStatusUpdatedAt: new Date(),
+        },
+      });
+    }
+    return { received: true, matched: true };
+  }
+
   async respond(token: string, input: TenantLeaseReviewInput) {
+    if (input.response === TenantLeaseReviewAction.ACCEPTED) {
+      throw new BadRequestException(
+        'Lease acceptance must be completed through DocuSign.',
+      );
+    }
+    return this.recordResponse(token, input);
+  }
+
+  private async recordResponse(
+    token: string,
+    input: TenantLeaseReviewInput,
+    verifiedSignature?: {
+      provider: 'DOCUSIGN';
+      envelopeId: string;
+      name: string;
+      signedAt: Date;
+    },
+  ) {
     const { onboarding, snapshot } = await this.loadReview(token);
     if (
       onboarding.responseAt ||
@@ -1154,22 +1237,61 @@ export class TenantLeaseOnboardingService {
         'A note is required when requesting changes',
       );
     }
+    if (
+      input.response !== TenantLeaseReviewAction.ACCEPTED &&
+      onboarding.docusignStatus?.toLowerCase() === 'creating'
+    ) {
+      throw new ConflictException(
+        'DocuSign signing is being prepared. Please wait a moment before submitting this response.',
+      );
+    }
     if (input.response === TenantLeaseReviewAction.ACCEPTED) {
-      const signatureName = input.signatureName?.trim();
-      const tenantName = onboarding.lease.tenancy.tenant.legalName.trim();
-      if (!input.signatureConsent || !signatureName) {
+      if (!verifiedSignature) {
         throw new BadRequestException(
-          'Enter your legal name and confirm that you intend to sign this agreement',
+          'Lease acceptance must be verified by DocuSign.',
         );
       }
+      const signatureName = verifiedSignature.name.trim();
+      const tenantName = onboarding.lease.tenancy.tenant.legalName.trim();
       if (signatureName.toLocaleLowerCase() !== tenantName.toLocaleLowerCase()) {
         throw new BadRequestException(
           'The electronic signature must match the tenant name on the agreement',
         );
       }
     }
+    if (
+      input.response !== TenantLeaseReviewAction.ACCEPTED &&
+      onboarding.docusignEnvelopeId
+    ) {
+      const currentStatus = onboarding.docusignStatus?.toLowerCase();
+      if (currentStatus === 'completed') {
+        throw new ConflictException(
+          'This lease has already been signed through DocuSign.',
+        );
+      }
+      if (!['declined', 'voided'].includes(currentStatus ?? '')) {
+        if (!this.docusign?.isConfigured()) {
+          throw new ServiceUnavailableException(
+            'DocuSign is unavailable to cancel the pending signing session.',
+          );
+        }
+        await this.docusign.voidEnvelope(
+          onboarding.docusignEnvelopeId,
+          'Tenant requested a change or declined the lease.',
+        );
+        await this.prisma.tenantLeaseOnboarding.update({
+          where: { id: onboarding.id },
+          data: {
+            docusignStatus: 'voided',
+            docusignStatusUpdatedAt: new Date(),
+          },
+        });
+      }
+    }
 
     const now = new Date();
+    const signatureName = verifiedSignature?.name;
+    const signedAt = verifiedSignature?.signedAt ?? now;
     const today = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     );
@@ -1217,7 +1339,7 @@ export class TenantLeaseOnboardingService {
           },
           data: {
             status,
-            ...(input.response === TenantLeaseReviewAction.ACCEPTED ? { signedAt: now } : {}),
+            ...(input.response === TenantLeaseReviewAction.ACCEPTED ? { signedAt } : {}),
           },
         });
         if (updatedLease.count !== 1) {
@@ -1375,8 +1497,10 @@ export class TenantLeaseOnboardingService {
               agreement: {
                 ...snapshotJson(snapshot.agreement),
                 execution: {
-                  tenantSignatureName: input.signatureName!.trim(),
-                  tenantSignedAt: now.toISOString(),
+                tenantSignatureName: signatureName!,
+                tenantSignedAt: signedAt.toISOString(),
+                signatureProvider: verifiedSignature!.provider,
+                docusignEnvelopeId: verifiedSignature!.envelopeId,
                 },
               } as Prisma.InputJsonObject,
             },
@@ -1411,8 +1535,10 @@ export class TenantLeaseOnboardingService {
               responseMessage: input.message?.trim() ?? '',
               ...(input.response === TenantLeaseReviewAction.ACCEPTED
                 ? {
-                    tenantSignatureName: input.signatureName!.trim(),
-                    tenantSignedAt: now.toISOString(),
+                    tenantSignatureName: signatureName!,
+                    tenantSignedAt: signedAt.toISOString(),
+                    signatureProvider: verifiedSignature!.provider,
+                    docusignEnvelopeId: verifiedSignature!.envelopeId,
                   }
                 : {}),
             } satisfies Prisma.InputJsonObject,
@@ -1453,6 +1579,7 @@ export class TenantLeaseOnboardingService {
       input.response,
       input.message,
       token,
+      status,
     );
 
     return {
@@ -1462,10 +1589,10 @@ export class TenantLeaseOnboardingService {
       responseAt: now,
       tenantSignatureName:
         input.response === TenantLeaseReviewAction.ACCEPTED
-          ? input.signatureName!.trim()
+          ? signatureName!
           : null,
       tenantSignedAt:
-        input.response === TenantLeaseReviewAction.ACCEPTED ? now : null,
+        input.response === TenantLeaseReviewAction.ACCEPTED ? signedAt : null,
     };
   }
 
@@ -1477,6 +1604,7 @@ export class TenantLeaseOnboardingService {
     input: ResendTenantLeaseOnboardingInput,
   ) {
     assertCanManage(role);
+    this.logger.log(`Lease review email resend requested for lease ${leaseId}`);
     const token = createReviewToken();
     const expiresAt = new Date(Date.now() + tokenLifetimeMs);
     const updated = await this.prisma.$transaction(
@@ -1535,6 +1663,21 @@ export class TenantLeaseOnboardingService {
         ) {
           throw new ConflictException(
             'Only pending or change-requested offers can be resent',
+          );
+        }
+        if (onboarding.docusignStatus?.toLowerCase() === 'creating') {
+          throw new ConflictException(
+            'DocuSign signing is being prepared. Wait before resending this lease offer.',
+          );
+        }
+        if (
+          onboarding.docusignEnvelopeId &&
+          !['declined', 'voided'].includes(
+            onboarding.docusignStatus?.toLowerCase() ?? '',
+          )
+        ) {
+          throw new ConflictException(
+            'Cancel or finish the active DocuSign envelope before resending this lease offer',
           );
         }
         const hasEdits = Object.values(input).some(
@@ -1691,6 +1834,9 @@ export class TenantLeaseOnboardingService {
               responseAt: null,
               responseAction: null,
               responseNote: null,
+              docusignEnvelopeId: null,
+              docusignStatus: null,
+              docusignStatusUpdatedAt: null,
             },
           });
         const nextVersion = (onboarding.snapshots[0]?.version ?? 0) + 1;
@@ -1976,12 +2122,17 @@ export class TenantLeaseOnboardingService {
             : 1,
         utilitiesResponsibility: emailOffer.utilitiesResponsibility,
         additionalTerms: lease.terms,
+        loginUrl: tenantSignInUrl(this.config, email),
+        logoUrl: new URL(
+          '/images/new%20logo.png',
+          dashboardUrl(this.config, '/'),
+        ).toString(),
         reviewUrl: url,
         expiresAt,
       });
       await this.email.send(email, message.subject, message.text, message.html);
       this.logger.log(
-        `Lease review email successfully sent to ${email} for ${propertyName}`,
+        `Lease review email accepted by SMTP server for ${email} (${propertyName})`,
       );
       return true;
     } catch (error) {
@@ -1999,6 +2150,7 @@ export class TenantLeaseOnboardingService {
       manager?: { name?: string | null; email?: string | null } | null;
       lease: {
         id: string;
+        startDate: Date;
         tenancy: {
           property: { name?: string | null };
           tenant: { legalName?: string | null; email?: string | null };
@@ -2006,8 +2158,9 @@ export class TenantLeaseOnboardingService {
       };
     },
     action: TenantLeaseReviewAction,
-    message?: string,
-    token?: string,
+    message: string | undefined,
+    token: string | undefined,
+    leaseStatus: LeaseStatus,
   ): Promise<void> {
     const propertyName =
       onboarding.lease.tenancy.property.name || 'your property';
@@ -2029,23 +2182,34 @@ export class TenantLeaseOnboardingService {
             '',
             `View your dashboard: ${dashboardUrl(this.config)}`,
           ].join('\n');
-          await this.email.send(managerEmail, subject, text);
-          this.logger.log(
-            `Lease acceptance notification email sent to manager (${managerEmail})`,
-          );
+          try {
+            await this.email.send(managerEmail, subject, text);
+            this.logger.log(
+              `Lease acceptance notification email accepted by SMTP server for manager (${managerEmail})`,
+            );
+          } catch (error) {
+            this.logger.error(
+              `Failed to send lease acceptance notification email for onboarding ${onboarding.id} to manager (${managerEmail}): ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         }
         if (tenantEmail && token) {
-          const url = reviewUrl(this.config, token);
-          const subject = `Lease confirmed: ${propertyName}`;
-          const text = [
-            `Hello ${tenantName},`,
-            '',
-            `You have accepted the lease agreement for ${propertyName}. Your tenancy is confirmed.`,
-            `You can access and download your signed agreement at any time here: ${url}`,
-          ].join('\n');
-          await this.email.send(tenantEmail, subject, text);
+          const activationEmail = createTenantLeaseActivationEmail({
+            tenantName,
+            propertyName,
+            loginUrl: tenantSignInUrl(this.config, tenantEmail),
+            signedLeaseUrl: reviewUrl(this.config, token),
+            leaseActive: leaseStatus === LeaseStatus.ACTIVE,
+            leaseStartDate: onboarding.lease.startDate,
+          });
+          await this.email.send(
+            tenantEmail,
+            activationEmail.subject,
+            activationEmail.text,
+            activationEmail.html,
+          );
           this.logger.log(
-            `Lease confirmation email sent to tenant (${tenantEmail})`,
+            `Lease activation email accepted by SMTP server for tenant (${tenantEmail})`,
           );
         }
       } else if (action === TenantLeaseReviewAction.CHANGES_REQUESTED) {
@@ -2063,7 +2227,7 @@ export class TenantLeaseOnboardingService {
           ].join('\n');
           await this.email.send(managerEmail, subject, text);
           this.logger.log(
-            `Lease change request notification email sent to manager (${managerEmail})`,
+            `Lease change request notification email accepted by SMTP server for manager (${managerEmail})`,
           );
         }
       } else if (action === TenantLeaseReviewAction.DECLINED) {
@@ -2081,7 +2245,7 @@ export class TenantLeaseOnboardingService {
             .join('\n');
           await this.email.send(managerEmail, subject, text);
           this.logger.log(
-            `Lease decline notification email sent to manager (${managerEmail})`,
+            `Lease decline notification email accepted by SMTP server for manager (${managerEmail})`,
           );
         }
       }

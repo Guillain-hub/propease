@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext } from "react";
+import { dashboardEndpointLabel, reportDashboardPerformance } from "@/components/dashboard-performance";
 
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
@@ -11,8 +12,10 @@ export type AuthUser = {
   email: string;
   emailVerifiedAt: string | null;
   name: string;
+  phone: string | null;
   role: string | null;
   onboardingCompleted: boolean;
+  pendingInvitation: boolean;
   memberships: Array<{
     organisationId: string;
     organisationName: string;
@@ -22,6 +25,7 @@ export type AuthUser = {
     role: string;
   }>;
   hasTenantAccess: boolean;
+  providers: string[];
 };
 
 export type AuthProfileResponse = {
@@ -54,11 +58,15 @@ export function requestAuthProfile(
   const existing = authProfileRequests.get(scope);
   if (existing) return existing;
 
+  const startedAt = performance.now();
+  reportDashboardPerformance("auth-profile-request-start", { scope });
+  let responseStatus: number | undefined;
   const request = fetch(`${apiBaseUrl}/auth/me`, {
     credentials: "include",
     cache: "no-store",
   })
     .then(async (response) => {
+      responseStatus = response.status;
       const body = response.ok
         ? (await response.json()) as { user?: AuthUser }
         : undefined;
@@ -67,6 +75,26 @@ export function requestAuthProfile(
         status: response.status,
         user: body?.user,
       };
+    })
+    .then((result) => {
+      reportDashboardPerformance("auth-profile-request-finish", {
+        scope,
+        endpoint: dashboardEndpointLabel("/auth/me"),
+        status: result.status,
+        failed: !result.ok,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return result;
+    })
+    .catch((requestError: unknown) => {
+      reportDashboardPerformance("auth-profile-request-finish", {
+        scope,
+        endpoint: dashboardEndpointLabel("/auth/me"),
+        status: responseStatus ?? 0,
+        failed: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      throw requestError;
     })
     .finally(() => {
       if (authProfileRequests.get(scope) === request) {

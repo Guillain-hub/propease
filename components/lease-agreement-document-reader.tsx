@@ -1,27 +1,36 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Download, Minus, Plus, Printer, X } from "lucide-react";
 import Image from "next/image";
 import type { LeaseAgreementDocumentData } from "./lease-agreement-document";
 
+const ignoreReadyState = () => {};
+
 export function LeaseAgreementDocumentReader({
   document,
   fileName,
-  onReady,
+  onReady = ignoreReadyState,
   onEdit,
   openLabel = "Open lease PDF",
+  presentation = "modal",
+  toolbarActions,
+  children,
 }: {
   document: LeaseAgreementDocumentData;
   fileName: string;
-  onReady: (ready: boolean) => void;
-  onEdit: () => void;
+  onReady?: (ready: boolean) => void;
+  onEdit?: () => void;
   openLabel?: string;
+  presentation?: "modal" | "inline";
+  toolbarActions?: ReactNode;
+  children?: ReactNode;
 }) {
   const [zoom, setZoom] = useState(100);
   const [printError, setPrintError] = useState("");
   const [isOpen, setIsOpen] = useState(true);
+  const isInline = presentation === "inline";
 
   useEffect(() => {
     onReady(true);
@@ -29,7 +38,7 @@ export function LeaseAgreementDocumentReader({
   }, [document, onReady]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (isInline || !isOpen) return;
     const previousOverflow = window.document.body.style.overflow;
     window.document.body.style.overflow = "hidden";
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -40,7 +49,7 @@ export function LeaseAgreementDocumentReader({
       window.document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isOpen]);
+  }, [isInline, isOpen]);
 
   function handlePrint() {
     setPrintError("");
@@ -64,27 +73,15 @@ export function LeaseAgreementDocumentReader({
     }
   }
 
-  const reader = isOpen ? (
-    <div
-      className="lease-agreement-reader-overlay"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) setIsOpen(false);
-      }}
-    >
-      <section
-        className="lease-agreement-reader-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="lease-agreement-reader-title"
-      >
-    <div className="lease-agreement-reader">
+  const readerContent = (
+    <div className={`lease-agreement-reader${isInline ? " is-inline" : ""}`}>
       <header className="lease-agreement-reader-toolbar">
         <div className="lease-agreement-reader-file">
-          <span className="lease-agreement-reader-badge">PDF</span>
+          {!isInline && <span className="lease-agreement-reader-badge">PDF</span>}
           <div className="lease-agreement-reader-file-copy">
             <h2 id="lease-agreement-reader-title" title={fileName}>{fileName}</h2>
             <span className="lease-agreement-reader-status">
-              Lease preview
+              {isInline ? "Ready to review" : "Lease preview"}
             </span>
           </div>
         </div>
@@ -108,13 +105,16 @@ export function LeaseAgreementDocumentReader({
           >
             <Plus size={15} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            className="lease-agreement-reader-edit"
-            onClick={onEdit}
-          >
-            Edit
-          </button>
+          {toolbarActions}
+          {onEdit && (
+            <button
+              type="button"
+              className="lease-agreement-reader-edit"
+              onClick={onEdit}
+            >
+              Edit
+            </button>
+          )}
           <button
             type="button"
             className="lease-agreement-reader-download"
@@ -128,14 +128,16 @@ export function LeaseAgreementDocumentReader({
             <Printer size={15} aria-hidden="true" />
             Print
           </button>
-          <button
-            type="button"
-            className="lease-agreement-reader-close"
-            aria-label="Close document preview"
-            onClick={() => setIsOpen(false)}
-          >
-            <X size={17} aria-hidden="true" />
-          </button>
+          {!isInline && (
+            <button
+              type="button"
+              className="lease-agreement-reader-close"
+              aria-label="Close document preview"
+              onClick={() => setIsOpen(false)}
+            >
+              <X size={17} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -149,7 +151,8 @@ export function LeaseAgreementDocumentReader({
         <div
           className="lease-agreement-paper-scale"
           style={{
-            transform: `scale(${zoom / 100})`,
+            zoom: isInline ? zoom / 100 : undefined,
+            transform: isInline ? undefined : `scale(${zoom / 100})`,
             transformOrigin: "top center",
           }}
         >
@@ -401,9 +404,8 @@ export function LeaseAgreementDocumentReader({
               <h2>ARTICLE 7 — EXECUTION &amp; SIGNATURES</h2>
               <p>
                 IN WITNESS WHEREOF, the parties confirm that they have reviewed
-                the terms of this Agreement. Signatures may be made below or
-                through a signing service separately arranged by the parties.
-                PropEase does not initiate a DocuSign signing request.
+                the terms of this Agreement. The tenant signs through a secure
+                DocuSign session opened from the lease-review page.
               </p>
               <p className="lease-agreement-receipt-note">
                 Tenant attaches proof of payment for{" "}
@@ -419,9 +421,21 @@ export function LeaseAgreementDocumentReader({
                 </div>
                 <div>
                   <span>Tenant / Lessee Signature</span>
-                  <i aria-hidden="true" />
+                  {document.tenantSignatureName ? (
+                    <strong className="lease-agreement-signed-value">
+                      {document.tenantSignatureName}
+                    </strong>
+                  ) : (
+                    <i aria-hidden="true" />
+                  )}
                   <small>Date</small>
-                  <i aria-hidden="true" />
+                  {document.tenantSignedDate ? (
+                    <strong className="lease-agreement-signed-value">
+                      {document.tenantSignedDate}
+                    </strong>
+                  ) : (
+                    <i aria-hidden="true" />
+                  )}
                 </div>
                 {document.includeWitness && (
                   <>
@@ -450,15 +464,35 @@ export function LeaseAgreementDocumentReader({
 
             <footer className="lease-agreement-running-footer">
               <span>Generated electronically by PropEase</span>
-              <span>Draft for review · Signing service not connected</span>
+              <span>Draft for review · Sign through DocuSign from lease review</span>
             </footer>
           </article>
         </div>
       </div>
+      {children}
     </div>
+  );
+  const reader = isInline ? (
+    <div className="lease-agreement-reader-inline">{readerContent}</div>
+  ) : isOpen ? (
+    <div
+      className="lease-agreement-reader-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setIsOpen(false);
+      }}
+    >
+      <section
+        className="lease-agreement-reader-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="lease-agreement-reader-title"
+      >
+        {readerContent}
       </section>
     </div>
   ) : null;
+
+  if (isInline) return reader;
 
   return (
     <>

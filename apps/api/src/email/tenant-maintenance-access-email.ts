@@ -38,8 +38,6 @@ export function createTenantMaintenanceAccessEmail(
     `Open the maintenance portal: ${input.maintenanceUrl}`,
     `This secure link expires on ${expirationDate}.`,
     '',
-    'This email is separate from your lease review. To review or respond to the lease offer, open the separate lease agreement email.',
-    '',
     'If you were not expecting this link, contact your property manager.',
     '',
     'PropEase Team',
@@ -92,7 +90,6 @@ export function createTenantMaintenanceAccessEmail(
                   </td></tr>
                 </table>
                 <p style="margin:0 0 16px;color:#8794a3;font-size:11px;line-height:1.5;">This secure link expires on ${escape(expirationDate)}.</p>
-                <p style="margin:0 0 16px;border-left:3px solid #d5e4f1;padding:10px 12px;background:#f7f9fc;color:#526275;font-size:12px;line-height:1.6;"><strong>This email is separate from your lease review.</strong> To review or respond to the lease offer, open the separate lease agreement email.</p>
                 <p style="margin:0;color:#526275;font-size:13px;line-height:1.6;">If you were not expecting this link, contact your property manager.<br><br><strong>PropEase Team</strong></p>
               </td>
             </tr>

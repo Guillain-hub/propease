@@ -8,9 +8,12 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isWorkspace = pathname.startsWith("/dashboard");
   const isTenantMaintenance = pathname.startsWith("/tenant-maintenance");
-  const isTenantPortal = pathname.startsWith("/tenant-portal");
+  const isTenantPortal =
+    pathname === "/tenant" || pathname.startsWith("/tenant-portal");
   const isTenantLeaseReview = pathname.startsWith("/tenant-lease-review");
   const isAuthFlow = pathname.startsWith("/onboarding");
+  const hideSiteHeader =
+    isWorkspace || isTenantMaintenance || isTenantPortal;
   const isStandalone =
     isWorkspace ||
     isTenantMaintenance ||
@@ -19,7 +22,7 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
 
   return (
     <>
-      {!isStandalone && <SiteHeader />}
+      {!hideSiteHeader && <SiteHeader />}
       <main className={isAuthFlow ? "auth-flow-site-main" : isWorkspace ? "dashboard-site-main" : isTenantMaintenance ? "tenant-maintenance-site-main" : isTenantPortal ? "tenant-portal-site-main" : isTenantLeaseReview ? "tenant-lease-review-site-main" : "site-main"}>
         {children}
       </main>

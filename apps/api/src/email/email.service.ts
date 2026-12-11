@@ -43,13 +43,32 @@ export class EmailService {
     });
 
     try {
-      await transporter.sendMail({
+      const info = await transporter.sendMail({
         from: sender,
         to,
         subject,
         text,
         ...(html ? { html } : {}),
       });
+      const normalizedRecipient = to.trim().toLowerCase();
+      const acceptedRecipients: unknown[] = Array.isArray(info.accepted)
+        ? info.accepted
+        : [];
+      const recipientAccepted = acceptedRecipients.some((recipient) => {
+        if (typeof recipient === 'string') {
+          return recipient.trim().toLowerCase() === normalizedRecipient;
+        }
+        return (
+          recipient !== null &&
+          typeof recipient === 'object' &&
+          'address' in recipient &&
+          typeof recipient.address === 'string' &&
+          recipient.address.trim().toLowerCase() === normalizedRecipient
+        );
+      });
+      if (!recipientAccepted) {
+        throw new Error('SMTP server did not accept the email recipient');
+      }
     } finally {
       transporter.close();
     }

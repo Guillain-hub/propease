@@ -12,6 +12,8 @@ export type TenantLeaseOfferEmailInput = {
   dueDay: number;
   utilitiesResponsibility?: string | null;
   additionalTerms?: unknown;
+  loginUrl: string;
+  logoUrl: string;
   reviewUrl: string;
   expiresAt: Date;
 };
@@ -147,6 +149,8 @@ export function createTenantLeaseOfferEmail(
     input.utilitiesResponsibility?.trim() ||
     'Not specified in this offer; see the full agreement for details.';
   const conditions = termEntries(input.additionalTerms);
+  const loginUrl = input.loginUrl;
+  const logoUrl = input.logoUrl;
   const reviewUrl = input.reviewUrl;
   const expirationDate = displayDate(input.expiresAt.toISOString());
 
@@ -171,8 +175,11 @@ export function createTenantLeaseOfferEmail(
         ]
       : []),
     '',
-    'To review the full agreement, open the secure link below. If you have questions or want to request changes, you can do that after reviewing the agreement. We are happy to help if anything is unclear.',
+    'Sign in to PropEase using this email address. Your tenant profile will be connected to the details on your lease, and you will be asked to create a PropEase password the first time you sign in.',
     '',
+    `Sign in to PropEase: ${loginUrl}`,
+    '',
+    'You can also open the secure lease review link below to read the agreement and respond. If you have questions or want to request changes, we are happy to help.',
     `Review the full agreement: ${reviewUrl}`,
     `This secure review link expires on ${expirationDate}.`,
     '',
@@ -226,15 +233,14 @@ export function createTenantLeaseOfferEmail(
     </style>
   </head>
   <body style="margin:0;padding:0;background:#f2f5f8;font-family:Arial,Helvetica,sans-serif;color:#26384b;">
-    <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your lease details are ready to review in PropEase.</div>
+    <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your lease has been updated. Sign in to PropEase to access your tenant account.</div>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f2f5f8;">
       <tr>
         <td class="email-outer" align="center" style="padding:30px 16px;">
           <table class="email-card" role="presentation" width="600" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e3e9ef;border-radius:10px;overflow:hidden;">
             <tr>
               <td class="email-header" style="padding:24px 34px;background:#14283f;">
-                <div style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:.2px;">PropEase</div>
-                <div style="margin-top:5px;color:#c5d2df;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;">Property management, made simpler</div>
+                <img src="${escape(logoUrl)}" width="168" alt="PropEase" style="display:block;width:168px;max-width:100%;height:auto;border:0;">
               </td>
             </tr>
             <tr>
@@ -242,7 +248,7 @@ export function createTenantLeaseOfferEmail(
                 <p style="margin:0 0 8px;color:#64748b;font-size:12px;">LEASE OFFER</p>
                 <h1 style="margin:0 0 18px;color:#14283f;font-size:25px;line-height:1.3;">${escape(subject)}</h1>
                 <p style="margin:0 0 10px;color:#26384b;font-size:15px;">Hi <strong>${escape(input.tenantName)}</strong>,</p>
-                <p style="margin:0 0 22px;color:#526275;font-size:14px;line-height:1.65;">Welcome to PropEase. Your lease agreement for <strong>${escape(input.propertyName)}</strong> (${escape(input.unitLabel)}) is ready in PropEase.</p>
+                <p style="margin:0 0 22px;color:#526275;font-size:14px;line-height:1.65;">Welcome to PropEase. Your lease agreement for <strong>${escape(input.propertyName)}</strong> (${escape(input.unitLabel)}) is ready. Sign in with Google using this email address and your tenant profile will be connected to the details on your lease. The first time you sign in, you will be asked to create a PropEase password.</p>
 
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:20px;border:1px solid #e5ebf0;border-radius:7px;background:#f8fafc;">
                   <tr><td style="padding:15px 16px;">
@@ -275,12 +281,13 @@ export function createTenantLeaseOfferEmail(
                     : ''
                 }
 
-                <p style="margin:22px 0 16px;color:#526275;font-size:13px;line-height:1.65;">To review the full agreement, open the secure link below. If you have questions or want to request changes, you can do that after reviewing the agreement. We are happy to help if anything is unclear.</p>
+                <p style="margin:22px 0 16px;color:#526275;font-size:13px;line-height:1.65;">View your lease and respond to the offer. You can sign in to your tenant account using the same email address.</p>
                 <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 16px;">
                   <tr><td align="center" bgcolor="#225b85" style="border-radius:6px;">
-                    <a href="${escape(reviewUrl)}" style="display:inline-block;padding:13px 22px;border:1px solid #225b85;border-radius:6px;background:#225b85;color:#ffffff;font-size:14px;font-weight:700;line-height:1.2;text-align:center;text-decoration:none;">Review Your Lease Agreement</a>
+                    <a href="${escape(reviewUrl)}" style="display:inline-block;padding:13px 22px;border:1px solid #225b85;border-radius:6px;background:#225b85;color:#ffffff;font-size:14px;font-weight:700;line-height:1.2;text-align:center;text-decoration:none;">View Lease</a>
                   </td></tr>
                 </table>
+                <p style="margin:0 0 8px;color:#526275;font-size:13px;line-height:1.65;">To access your tenant account, <a href="${escape(loginUrl)}" style="color:#225b85;font-weight:700;">sign in to PropEase</a>. If anything is unclear, we are happy to help.</p>
                 <p style="margin:0 0 16px;color:#8794a3;font-size:11px;line-height:1.5;">This secure review link expires on ${escape(expirationDate)}.</p>
                 <p style="margin:0;color:#526275;font-size:13px;line-height:1.6;">Best,<br><strong>PropEase Team</strong></p>
               </td>

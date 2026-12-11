@@ -4,29 +4,37 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Eye, EyeOff, Mail } from "lucide-react";
 
-type AuthFormProps = { mode: "login" | "register" };
+type AuthFormProps = {
+  mode: "login" | "register";
+  initialGoogleFallback?: boolean;
+  initialTenantFlow?: boolean;
+};
 type ApiError = { message?: string | string[] };
 
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ?? "/api/v1"
 ).replace(/\/+$/, "");
 
-export function AuthForm({ mode }: AuthFormProps) {
+export function AuthForm({
+  mode,
+  initialGoogleFallback = false,
+  initialTenantFlow = false,
+}: AuthFormProps) {
   const router = useRouter();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(initialGoogleFallback);
   const [submitting, setSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [invitationToken, setInvitationToken] = useState("");
   const [loginMethod, setLoginMethod] = useState<"choice" | "password" | "otp">(
-    "choice",
+    initialGoogleFallback ? "otp" : "choice",
   );
   const [otpRequested, setOtpRequested] = useState(false);
   const [otpCode, setOtpCode] = useState("");
   const [email, setEmail] = useState("");
   const [otpLinkRequired, setOtpLinkRequired] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
-  const [tenantFlow, setTenantFlow] = useState(false);
+  const [tenantFlow, setTenantFlow] = useState(initialTenantFlow);
   const formRef = useRef<HTMLFormElement>(null);
   const isRegister = mode === "register";
 
@@ -34,6 +42,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     const params = new URLSearchParams(window.location.search);
     setTenantFlow(params.get("flow") === "tenant");
     setInvitationToken(params.get("invitation") ?? "");
+    setEmail(params.get("email") ?? "");
     if (!isRegister && params.get("googleFallback") === "otp") {
       setExpanded(true);
       setLoginMethod("otp");
@@ -250,6 +259,7 @@ export function AuthForm({ mode }: AuthFormProps) {
               maxLength={320}
               placeholder="you@example.com"
               required
+              autoFocus={initialGoogleFallback}
               value={email}
               readOnly={otpLinkRequired}
               onChange={(event) => {

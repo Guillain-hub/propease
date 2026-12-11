@@ -21,9 +21,10 @@ describe('createTenantMaintenanceAccessEmail', () => {
       'href="https://app.example.test/tenant-maintenance?token=secret&amp;source=email"',
     );
     expect(email.html).toContain('Open Maintenance Portal</a>');
-    expect(email.html).toContain('This email is separate from your lease review.');
+    expect(email.html).not.toContain('lease review');
+    expect(email.html).not.toContain('lease agreement email');
     expect(email.text).toContain(`Open the maintenance portal: https://app.example.test/tenant-maintenance?token=secret&source=email`);
-    expect(email.text).toContain('separate from your lease review');
+    expect(email.text).not.toContain('lease review');
     expect(email.text).toContain('1 January 2027');
   });
 });

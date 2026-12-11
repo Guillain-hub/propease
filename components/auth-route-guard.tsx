@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useEffect, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -67,6 +68,7 @@ export function AuthRouteGuard({
           typeof user.name !== "string" ||
           typeof user.email !== "string" ||
           typeof user.onboardingCompleted !== "boolean" ||
+          typeof user.pendingInvitation !== "boolean" ||
           !Array.isArray(user.memberships) ||
           !user.memberships.every(
             (membership) =>
@@ -85,6 +87,10 @@ export function AuthRouteGuard({
 
         const hasWorkspace = user.memberships.length > 0;
         if (mode === "dashboard") {
+          if (user.pendingInvitation) {
+            router.replace("/onboarding");
+            return;
+          }
           if (!user.onboardingCompleted) {
             router.replace("/onboarding");
             return;
@@ -120,7 +126,7 @@ export function AuthRouteGuard({
           return;
         }
 
-        if (user.onboardingCompleted) {
+        if (user.onboardingCompleted && !user.pendingInvitation) {
           router.replace(
             user.hasTenantAccess && !hasWorkspace
               ? "/tenant-portal"
@@ -130,7 +136,7 @@ export function AuthRouteGuard({
           );
           return;
         }
-        if (user.hasTenantAccess && !hasWorkspace) {
+        if (user.hasTenantAccess && !hasWorkspace && !user.pendingInvitation) {
           router.replace("/tenant-portal");
           return;
         }
@@ -173,7 +179,20 @@ export function AuthRouteGuard({
           </button>
         </>
       ) : (
-        <p>Checking your account…</p>
+        <>
+          {mode === "dashboard" && (
+            <Image
+              className="auth-route-state-logo"
+              src="/images/new logo.png"
+              alt="PropEase"
+              width={400}
+              height={133}
+              priority
+              fetchPriority="high"
+            />
+          )}
+          <p>Checking your account…</p>
+        </>
       )}
     </section>
   );

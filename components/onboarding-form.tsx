@@ -51,6 +51,10 @@ export function OnboardingForm() {
   const [accountType, setAccountType] = useState<AccountType | null>(null);
   const email = user?.email ?? "";
   const [legalLandlordName, setLegalLandlordName] = useState(user?.name ?? "");
+  const [profileName, setProfileName] = useState(user?.name ?? "");
+  const [telephone, setTelephone] = useState(user?.phone ?? "");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [country, setCountry] = useState("RW");
   const [currency, setCurrency] = useState("RWF");
   const emailVerified = Boolean(user?.emailVerifiedAt);
@@ -59,6 +63,10 @@ export function OnboardingForm() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (user?.pendingInvitation) {
+      return;
+    }
+
     if (user?.role === "TENANT" || user?.hasTenantAccess) {
       router.replace("/tenant");
     } else if (user?.onboardingCompleted) {
@@ -105,6 +113,12 @@ export function OnboardingForm() {
             legalLandlordName: String(formData.get("legalLandlordName") ?? "").trim(),
             idOrPassportNumber: String(formData.get("idOrPassportNumber") ?? "").trim(),
             idPlaceOfIssue: String(formData.get("idPlaceOfIssue") ?? "").trim(),
+            landlordApprovalEmail:
+              String(formData.get("landlordApprovalEmail") ?? "").trim() || undefined,
+            landlordPaymentMethod: String(formData.get("landlordPaymentMethod") ?? "") || undefined,
+            landlordBankName: String(formData.get("landlordBankName") ?? "").trim(),
+            landlordBankAccount: String(formData.get("landlordBankAccount") ?? "").trim(),
+            landlordBankAccountOwner: String(formData.get("landlordBankAccountOwner") ?? "").trim(),
           }
         : {
             organisationName: String(formData.get("organisationName") ?? "").trim(),
@@ -147,6 +161,57 @@ export function OnboardingForm() {
     }
   }
 
+  async function completeInvitationSetup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isSubmitting) return;
+    if (newPassword !== confirmPassword) {
+      setError("Password confirmation does not match.");
+      return;
+    }
+
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const response = await fetch(`${apiBaseUrl}/auth/invitation/setup`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: profileName.trim(),
+          telephone: telephone.trim(),
+          newPassword,
+          confirmPassword,
+        }),
+      });
+      let body: ApiError | undefined;
+      try {
+        body = (await response.json()) as ApiError;
+      } catch {
+        body = undefined;
+      }
+      if (!response.ok) {
+        throw new Error(
+          getErrorMessage(
+            body,
+            response.status >= 500
+              ? "The service is temporarily unavailable. Please try again."
+              : "We couldn't complete account setup. Check the form and try again.",
+          ),
+        );
+      }
+      router.replace("/dashboard");
+    } catch (caught) {
+      setError(
+        caught instanceof TypeError
+          ? "Couldn't reach the PropEase API. Make sure it is running and try again."
+          : caught instanceof Error
+            ? caught.message
+            : "We couldn't complete account setup. Please try again.",
+      );
+      setIsSubmitting(false);
+    }
+  }
+
   if (!user) {
     return (
       <p className="auth-feedback auth-feedback-error" role="alert">
@@ -166,7 +231,79 @@ export function OnboardingForm() {
     <div className="onboarding-form">
       {error && <p className="auth-feedback auth-feedback-error" role="alert">{error}</p>}
 
-      {step === 1 ? (
+      {user.pendingInvitation ? (
+        <form className="onboarding-step" onSubmit={(event) => void completeInvitationSetup(event)}>
+          <div className="onboarding-identity">
+            <CheckCircle2 size={17} aria-hidden="true" />
+            <span>Invitation for <strong>{email}</strong></span>
+            <button
+              type="button"
+              onClick={() => void changeAccount()}
+              disabled={isChangingAccount}
+            >
+              {isChangingAccount ? "Signing out…" : "Change"}
+            </button>
+          </div>
+          <div className="onboarding-step-label">INVITED ACCOUNT · PROFILE SETUP</div>
+          <h2>Complete your account</h2>
+          <p>Set up your profile and password before joining the workspace.</p>
+          <div className="form-field">
+            <label htmlFor="invitation-profile-name">Full name</label>
+            <input
+              id="invitation-profile-name"
+              autoComplete="name"
+              minLength={2}
+              maxLength={160}
+              required
+              value={profileName}
+              onChange={(event) => setProfileName(event.currentTarget.value)}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="invitation-profile-phone">Phone number</label>
+            <input
+              id="invitation-profile-phone"
+              type="tel"
+              autoComplete="tel"
+              minLength={7}
+              maxLength={32}
+              required
+              value={telephone}
+              onChange={(event) => setTelephone(event.currentTarget.value)}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="invitation-new-password">Set password</label>
+            <input
+              id="invitation-new-password"
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={128}
+              required
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.currentTarget.value)}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="invitation-confirm-password">Confirm password</label>
+            <input
+              id="invitation-confirm-password"
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={128}
+              required
+              value={confirmPassword}
+              onChange={(event) => setConfirmPassword(event.currentTarget.value)}
+            />
+          </div>
+          <button type="submit" className="onboarding-primary-button" disabled={isSubmitting}>
+            {isSubmitting ? "Completing setup…" : "Complete setup and join"}
+            {!isSubmitting && <ArrowRight size={16} aria-hidden="true" />}
+          </button>
+        </form>
+      ) : step === 1 ? (
         <div className="onboarding-step">
           <div className="onboarding-identity">
             <CheckCircle2 size={17} aria-hidden="true" />
@@ -342,6 +479,51 @@ export function OnboardingForm() {
               </select>
             </div>
           </div>
+          {accountType === "landlord" && (
+            <>
+              <div className="onboarding-details-heading">
+                <span>Lease agreement defaults</span>
+                <strong>Optional</strong>
+              </div>
+              <p>Save reusable landlord and payment details now, or add them later in Organisation settings.</p>
+              <div className="form-field">
+                <label htmlFor="onboarding-approval-email">Landlord approval email</label>
+                <input
+                  id="onboarding-approval-email"
+                  name="landlordApprovalEmail"
+                  type="email"
+                  autoComplete="email"
+                  maxLength={320}
+                  defaultValue={email}
+                />
+              </div>
+              <div className="onboarding-location-fields">
+                <div className="form-field">
+                  <label htmlFor="onboarding-payment-method">Preferred payment method</label>
+                  <select id="onboarding-payment-method" name="landlordPaymentMethod" defaultValue="">
+                    <option value="">Choose later</option>
+                    <option value="BANK_TRANSFER">Bank transfer</option>
+                    <option value="MOBILE_MONEY">Mobile money</option>
+                    <option value="CASH">Cash</option>
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="onboarding-bank-name">Bank or mobile money provider</label>
+                  <input id="onboarding-bank-name" name="landlordBankName" maxLength={160} />
+                </div>
+              </div>
+              <div className="onboarding-location-fields">
+                <div className="form-field">
+                  <label htmlFor="onboarding-bank-account">Account / mobile money number</label>
+                  <input id="onboarding-bank-account" name="landlordBankAccount" maxLength={80} />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="onboarding-bank-account-owner">Account holder name</label>
+                  <input id="onboarding-bank-account-owner" name="landlordBankAccountOwner" maxLength={160} />
+                </div>
+              </div>
+            </>
+          )}
           <button type="submit" className="onboarding-primary-button" disabled={isSubmitting}>
             {isSubmitting ? "Completing registration…" : "Complete registration"}
             {!isSubmitting && <ArrowRight size={16} aria-hidden="true" />}

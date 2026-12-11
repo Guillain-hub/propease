@@ -22,6 +22,7 @@ import {
   MaintenanceStatus,
   MembershipRole,
   MembershipStatus,
+  PaymentType,
   Prisma,
   PropertyStatus,
   PropertyType,
@@ -1906,9 +1907,7 @@ export class LandlordService {
       await addAudit(transaction, organisationId, userId, 'tenancy.created', 'tenancy', created.id);
       return created;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    const maintenanceAccessSent =
-      await this.tenantMaintenance?.issueAccessForTenancy(tenancy.id) ?? false;
-    return { tenancy, maintenanceAccessSent };
+    return { tenancy };
   }
 
   async moveOut(
@@ -3298,6 +3297,18 @@ export class LandlordService {
     input: PaymentInput,
   ) {
     assertCanManage(role);
+    const paymentType = input.paymentType ?? PaymentType.RENT;
+    if (paymentType === PaymentType.SECURITY_DEPOSIT) {
+      if (!input.tenancyId) {
+        throw new BadRequestException('A tenancy is required for a security deposit payment');
+      }
+      if (input.allocationStrategy || input.rentPeriod || input.allocations.length) {
+        throw new BadRequestException('Security deposit payments cannot be allocated to rent');
+      }
+      if (input.tenantPaymentReportId) {
+        throw new BadRequestException('Tenant payment reports can only be allocated to rent');
+      }
+    }
     const periodBased = input.allocationStrategy === 'PERIOD';
     if (periodBased && (!input.tenancyId || !input.rentPeriod)) {
       throw new BadRequestException('A tenancy and rent month are required for period-based allocation');
@@ -3305,7 +3316,7 @@ export class LandlordService {
     if (periodBased && input.allocations.length) {
       throw new BadRequestException('Period-based payments are allocated automatically to the selected rent month');
     }
-    if (!periodBased && input.allocations.length === 0) {
+    if (paymentType === PaymentType.RENT && !periodBased && input.allocations.length === 0) {
       throw new BadRequestException('Select a rent charge or record the payment for a selected rent month');
     }
     const periodBounds = input.rentPeriod ? rentPeriodBounds(input.rentPeriod) : null;
@@ -3344,6 +3355,20 @@ export class LandlordService {
         : null;
       if (input.tenancyId && !tenancy) {
         throw new NotFoundException('Active tenancy was not found for this tenant');
+      }
+      const deposit = paymentType === PaymentType.SECURITY_DEPOSIT
+        ? await transaction.deposit.findFirst({
+            where: {
+              tenancyId: tenancy?.id,
+              tenancy: { tenantId: tenant.id, property: { organisationId } },
+            },
+          })
+        : null;
+      if (paymentType === PaymentType.SECURITY_DEPOSIT && !deposit) {
+        throw new NotFoundException('A security deposit was not found for this tenancy');
+      }
+      if (deposit && paymentAmount.gt(deposit.requiredAmount.minus(deposit.receivedAmount))) {
+        throw new ConflictException('Security deposit payment exceeds the remaining required amount');
       }
       const tenantPaymentReport = input.tenantPaymentReportId
         ? await transaction.tenantPaymentReport.findFirst({
@@ -3476,6 +3501,9 @@ export class LandlordService {
               amount: charge.balance.lt(paymentAmount) ? charge.balance : paymentAmount,
             }]
           : [];
+      } else if (paymentType === PaymentType.SECURITY_DEPOSIT) {
+        charges = [];
+        allocationsToApply = [];
       } else {
         charges = await transaction.rentCharge.findMany({
           where: {
@@ -3516,15 +3544,41 @@ export class LandlordService {
           organisationId,
           tenantId: tenant.id,
           tenancyId: paymentTenancyId,
+          depositId: deposit?.id,
           proofFileId: tenantPaymentReport?.proofFileId ?? input.proofFileId,
           amount: paymentAmount,
           method: input.method,
+          paymentType,
           reference: input.reference?.trim() || null,
           note: input.note?.trim() || null,
           receivedAt: new Date(input.receivedAt),
           recordedBy: userId,
         },
       });
+      if (deposit) {
+        const receivedAmount = deposit.receivedAmount.plus(paymentAmount);
+        const heldBalance = deposit.heldBalance.plus(paymentAmount);
+        await transaction.deposit.update({
+          where: { id: deposit.id },
+          data: {
+            receivedAmount,
+            heldBalance,
+            status: receivedAmount.gte(deposit.requiredAmount)
+              ? DepositStatus.HELD
+              : DepositStatus.PARTIALLY_RECEIVED,
+          },
+        });
+        await transaction.depositTransaction.create({
+          data: {
+            depositId: deposit.id,
+            type: DepositTransactionType.RECEIPT,
+            amount: paymentAmount,
+            date: new Date(input.receivedAt),
+            reason: input.note?.trim() || 'Security deposit received',
+            recordedBy: userId,
+          },
+        });
+      }
       let appliedAllocationTotal = new Prisma.Decimal(0);
       for (const allocation of allocationsToApply) {
         const allocatedAmount = allocation.amount;
@@ -3561,6 +3615,7 @@ export class LandlordService {
       }
       await addAudit(transaction, organisationId, userId, 'payment.recorded', 'payment', created.id, {
         amount: paymentAmount.toString(),
+        paymentType,
         allocationCount: allocationsToApply.length,
         unappliedAdvanceCredit: paymentAmount.minus(appliedAllocationTotal).toString(),
         manualRecord: true,
@@ -3633,7 +3688,7 @@ export class LandlordService {
     const payment = await this.prisma.$transaction(async (transaction) => {
       const existing = await transaction.payment.findFirst({
         where: { id: paymentId, organisationId },
-        include: { allocations: { include: { rentCharge: true } } },
+        include: { allocations: { include: { rentCharge: true } }, deposit: true },
       });
       if (!existing) throw new NotFoundException('Payment was not found in this organisation');
       if (existing.reversedAt) throw new ConflictException('This payment has already been reversed');
@@ -3652,6 +3707,37 @@ export class LandlordService {
                   : allocation.rentCharge.dueDate < dateOnly(new Date().toISOString())
                     ? RentChargeStatus.OVERDUE
                     : RentChargeStatus.PENDING,
+          },
+        });
+      }
+      if (existing.paymentType === PaymentType.SECURITY_DEPOSIT && existing.deposit) {
+        const receivedAmount = existing.deposit.receivedAmount.minus(existing.amount);
+        const heldBalance = existing.deposit.heldBalance.minus(existing.amount);
+        if (receivedAmount.lt(0) || heldBalance.lt(0)) {
+          throw new ConflictException('The security deposit balance cannot be reversed');
+        }
+        await transaction.deposit.update({
+          where: { id: existing.deposit.id },
+          data: {
+            receivedAmount,
+            heldBalance,
+            status: heldBalance.isZero()
+              ? receivedAmount.isZero()
+                ? DepositStatus.NOT_RECEIVED
+                : DepositStatus.REFUNDED
+              : receivedAmount.lt(existing.deposit.requiredAmount)
+                ? DepositStatus.PARTIALLY_RECEIVED
+                : DepositStatus.HELD,
+          },
+        });
+        await transaction.depositTransaction.create({
+          data: {
+            depositId: existing.deposit.id,
+            type: DepositTransactionType.ADJUSTMENT,
+            amount: existing.amount,
+            date: new Date(),
+            reason: `Payment reversal: ${input.reason.trim()}`,
+            recordedBy: userId,
           },
         });
       }
@@ -5398,6 +5484,11 @@ export class LandlordService {
           landlordId: true,
           landlordIdPlace: true,
           landlordTel: true,
+          landlordApprovalEmail: true,
+          landlordPaymentMethod: true,
+          landlordBankName: true,
+          landlordBankAccount: true,
+          landlordBankAccountOwner: true,
           createdAt: true,
         },
       }),
@@ -5411,13 +5502,33 @@ export class LandlordService {
     if (!organisation) throw new NotFoundException('Organisation was not found');
     const canReadLandlordProfile =
       role === MembershipRole.OWNER || role === MembershipRole.ADMIN;
-    const { landlordLegalName, landlordId, landlordIdPlace, landlordTel, ...organisationDetails } =
-      organisation;
+    const {
+      landlordLegalName,
+      landlordId,
+      landlordIdPlace,
+      landlordTel,
+      landlordApprovalEmail,
+      landlordPaymentMethod,
+      landlordBankName,
+      landlordBankAccount,
+      landlordBankAccountOwner,
+      ...organisationDetails
+    } = organisation;
     return {
       organisation: {
         ...organisationDetails,
         ...(canReadLandlordProfile
-          ? { landlordLegalName, landlordId, landlordIdPlace, landlordTel }
+          ? {
+              landlordLegalName,
+              landlordId,
+              landlordIdPlace,
+              landlordTel,
+              landlordApprovalEmail,
+              landlordPaymentMethod,
+              landlordBankName,
+              landlordBankAccount,
+              landlordBankAccountOwner,
+            }
           : {}),
       },
       auditLogs,
@@ -5449,6 +5560,23 @@ export class LandlordService {
     if (input.landlordTel !== undefined) {
       updateData.landlordTel = input.landlordTel?.trim() || null;
     }
+    if (input.landlordApprovalEmail !== undefined) {
+      updateData.landlordApprovalEmail =
+        input.landlordApprovalEmail?.trim() || null;
+    }
+    if (input.landlordPaymentMethod !== undefined) {
+      updateData.landlordPaymentMethod = input.landlordPaymentMethod || null;
+    }
+    if (input.landlordBankName !== undefined) {
+      updateData.landlordBankName = input.landlordBankName?.trim() || null;
+    }
+    if (input.landlordBankAccount !== undefined) {
+      updateData.landlordBankAccount = input.landlordBankAccount?.trim() || null;
+    }
+    if (input.landlordBankAccountOwner !== undefined) {
+      updateData.landlordBankAccountOwner =
+        input.landlordBankAccountOwner?.trim() || null;
+    }
     if (!Object.keys(updateData).length) {
       throw new BadRequestException('At least one setting must be provided');
     }
@@ -5473,6 +5601,11 @@ export class LandlordService {
           landlordId: true,
           landlordIdPlace: true,
           landlordTel: true,
+          landlordApprovalEmail: true,
+          landlordPaymentMethod: true,
+          landlordBankName: true,
+          landlordBankAccount: true,
+          landlordBankAccountOwner: true,
         },
       });
       await addAudit(

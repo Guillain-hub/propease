@@ -17,6 +17,8 @@ describe('createTenantLeaseOfferEmail', () => {
       dueDay: 1,
       utilitiesResponsibility: 'Tenant pays water & power',
       additionalTerms: { pets: 'No pets' },
+      loginUrl: 'https://app.example.test/tenant-login?email=ada%40example.test',
+      logoUrl: 'https://app.example.test/images/new%20logo.png',
       reviewUrl:
         'https://app.example.test/tenant-lease-review?token=secret&source=email',
       expiresAt: new Date('2026-12-01T00:00:00.000Z'),
@@ -31,15 +33,29 @@ describe('createTenantLeaseOfferEmail', () => {
     expect(email.html).toContain('Security deposit');
     expect(email.html).toContain('No pets');
     expect(email.html).toContain(
+      '<img src="https://app.example.test/images/new%20logo.png" width="168" alt="PropEase"',
+    );
+    expect(email.html).toContain(
       'href="https://app.example.test/tenant-lease-review?token=secret&amp;source=email"',
     );
-    expect(email.html).toContain('Review Your Lease Agreement</a>');
+    expect(email.html).toContain(
+      'href="https://app.example.test/tenant-lease-review?token=secret&amp;source=email" style="display:inline-block',
+    );
+    expect(email.html).toContain('>View Lease</a>');
+    expect(email.html).toContain(
+      'href="https://app.example.test/tenant-login?email=ada%40example.test"',
+    );
+    expect(email.html).toContain('sign in to PropEase</a>');
     expect(email.html).toContain('display:inline-block');
     expect(email.text).toContain('Tenant pays water & power');
     expect(email.text).toContain('Review the full agreement:');
+    expect(email.text).toContain(
+      'Sign in to PropEase: https://app.example.test/tenant-login?email=ada%40example.test',
+    );
+    expect(email.text).toContain('create a PropEase password');
     expect(email.text).toContain('Welcome to PropEase.');
     expect(email.text).toContain(
-      'We are happy to help if anything is unclear.',
+      'If you have questions or want to request changes, we are happy to help.',
     );
   });
 });

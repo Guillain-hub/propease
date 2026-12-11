@@ -5,6 +5,7 @@ import {
   MembershipRole,
   MaintenanceStatus,
   PaymentMethod,
+  PaymentType,
   Prisma,
   PropertyStatus,
   PropertyType,
@@ -38,6 +39,20 @@ describe('OrganisationSettingsInput', () => {
   it('accepts landlord profile fields without requiring organisation fields', async () => {
     const input = Object.assign(new OrganisationSettingsInput(), {
       landlordLegalName: 'Jordan Lee',
+      landlordApprovalEmail: 'leases@example.com',
+      landlordPaymentMethod: 'BANK_TRANSFER',
+      landlordBankName: 'Bank of Kigali',
+      landlordBankAccount: '1234567890',
+      landlordBankAccountOwner: 'Jordan Lee',
+    });
+
+    await expect(validate(input)).resolves.toHaveLength(0);
+  });
+
+  it('allows optional email and payment defaults to be cleared', async () => {
+    const input = Object.assign(new OrganisationSettingsInput(), {
+      landlordApprovalEmail: '',
+      landlordPaymentMethod: '',
     });
 
     await expect(validate(input)).resolves.toHaveLength(0);
@@ -200,13 +215,27 @@ describe('LandlordService settings updates', () => {
       'organisation-1',
       'user-1',
       MembershipRole.OWNER,
-      { landlordLegalName: '  Jordan Lee  ' },
+      {
+        landlordLegalName: '  Jordan Lee  ',
+        landlordApprovalEmail: ' leases@example.com ',
+        landlordPaymentMethod: 'BANK_TRANSFER',
+        landlordBankName: ' Bank of Kigali ',
+        landlordBankAccount: ' 1234567890 ',
+        landlordBankAccountOwner: ' Jordan Lee ',
+      },
     );
 
     expect(transaction.organisation.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 'organisation-1' },
-        data: { landlordLegalName: 'Jordan Lee' },
+        data: {
+          landlordLegalName: 'Jordan Lee',
+          landlordApprovalEmail: 'leases@example.com',
+          landlordPaymentMethod: 'BANK_TRANSFER',
+          landlordBankName: 'Bank of Kigali',
+          landlordBankAccount: '1234567890',
+          landlordBankAccountOwner: 'Jordan Lee',
+        },
       }),
     );
     expect(transaction.auditLog.create).toHaveBeenCalledWith({
@@ -219,6 +248,7 @@ describe('LandlordService settings updates', () => {
       }),
     });
   });
+
 });
 
 describe('LandlordService financial report sources', () => {
@@ -1011,6 +1041,62 @@ describe('LandlordService payment ledger', () => {
       }),
     ).rejects.toThrow('Select a rent charge or record the payment for a selected rent month');
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('records a security deposit payment in both payment and deposit ledgers', async () => {
+    const tx = makeTransaction();
+    tx.deposit.findFirst.mockResolvedValue({
+      id: 'deposit-1',
+      requiredAmount: new Prisma.Decimal('500.00'),
+      receivedAmount: new Prisma.Decimal('100.00'),
+      heldBalance: new Prisma.Decimal('100.00'),
+    });
+    const { landlord } = serviceFor(tx);
+
+    await landlord.createPayment(
+      'organisation-1',
+      'user-1',
+      MembershipRole.OWNER,
+      {
+        tenantId: 'tenant-1',
+        tenancyId: 'tenancy-1',
+        paymentType: PaymentType.SECURITY_DEPOSIT,
+        amount: '400.00',
+        method: PaymentMethod.BANK_TRANSFER,
+        note: 'Security deposit received',
+        receivedAt: new Date().toISOString(),
+        allocations: [],
+      },
+    );
+
+    expect(tx.payment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          depositId: 'deposit-1',
+          paymentType: PaymentType.SECURITY_DEPOSIT,
+          amount: new Prisma.Decimal('400.00'),
+        }),
+      }),
+    );
+    expect(tx.deposit.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          receivedAmount: new Prisma.Decimal('500.00'),
+          heldBalance: new Prisma.Decimal('500.00'),
+          status: 'HELD',
+        }),
+      }),
+    );
+    expect(tx.depositTransaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          depositId: 'deposit-1',
+          type: DepositTransactionType.RECEIPT,
+          amount: new Prisma.Decimal('400.00'),
+        }),
+      }),
+    );
+    expect(tx.rentCharge.update).not.toHaveBeenCalled();
   });
 
   it('requires an active lease covering the month when creating a rent charge', async () => {

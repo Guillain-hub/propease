@@ -20,4 +20,14 @@ export class UpdateAccountProfileDto {
   @IsString()
   @MaxLength(32)
   phone?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  idOrPassportNumber?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  idPlaceOfIssue?: string | null;
 }

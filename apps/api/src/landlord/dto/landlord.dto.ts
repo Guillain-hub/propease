@@ -7,6 +7,7 @@ import {
   MaintenanceStatus,
   NoticeType,
   PaymentMethod,
+  PaymentType,
   PropertyType,
   PropertyStatus,
   UnitStatus,
@@ -32,6 +33,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -618,6 +620,10 @@ export class PaymentInput {
   allocationStrategy?: 'PERIOD';
 
   @IsOptional()
+  @IsEnum(PaymentType)
+  paymentType?: PaymentType;
+
+  @IsOptional()
   @IsString()
   @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
   rentPeriod?: string;
@@ -995,6 +1001,32 @@ export class OrganisationSettingsInput {
   @IsString()
   @MaxLength(32)
   landlordTel?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_input, value) => value !== '')
+  @IsEmail()
+  @MaxLength(320)
+  landlordApprovalEmail?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_input, value) => value !== '')
+  @IsIn(['BANK_TRANSFER', 'MOBILE_MONEY', 'CASH'])
+  landlordPaymentMethod?: 'BANK_TRANSFER' | 'MOBILE_MONEY' | 'CASH' | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  landlordBankName?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  landlordBankAccount?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  landlordBankAccountOwner?: string | null;
 }
 
 export class SubscriptionCycleInput {

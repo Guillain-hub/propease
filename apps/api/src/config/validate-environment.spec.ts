@@ -120,4 +120,45 @@ describe('validateEnvironment', () => {
       }),
     ).toThrow('GOOGLE_REDIRECT_URI must use HTTPS in production');
   });
+
+  it('requires complete DocuSign settings and validates server endpoints', () => {
+    expect(() =>
+      validateEnvironment({
+        ...validEnvironment,
+        DOCUSIGN_INTEGRATION_KEY: 'integration-key',
+      }),
+    ).toThrow('DocuSign requires');
+
+    expect(
+      validateEnvironment({
+        ...validEnvironment,
+        DOCUSIGN_INTEGRATION_KEY: 'integration-key',
+        DOCUSIGN_USER_ID: '123e4567-e89b-12d3-a456-426614174000',
+        DOCUSIGN_ACCOUNT_ID: '123e4567-e89b-12d3-a456-426614174001',
+        DOCUSIGN_PRIVATE_KEY:
+          '-----BEGIN PRIVATE KEY-----\\nprivate-key\\n-----END PRIVATE KEY-----',
+        DOCUSIGN_API_BASE_PATH: 'https://demo.docusign.net/restapi',
+        DOCUSIGN_OAUTH_BASE_PATH: 'https://account-d.docusign.com',
+        DOCUSIGN_CONNECT_HMAC_SECRET: 'h'.repeat(32),
+      }),
+    ).toMatchObject({
+      DOCUSIGN_API_BASE_PATH: 'https://demo.docusign.net/restapi',
+      DOCUSIGN_OAUTH_BASE_PATH: 'https://account-d.docusign.com',
+      DOCUSIGN_PRIVATE_KEY:
+        '-----BEGIN PRIVATE KEY-----\nprivate-key\n-----END PRIVATE KEY-----',
+    });
+
+    expect(() =>
+      validateEnvironment({
+        ...validEnvironment,
+        DOCUSIGN_INTEGRATION_KEY: 'integration-key',
+        DOCUSIGN_USER_ID: '123e4567-e89b-12d3-a456-426614174000',
+        DOCUSIGN_ACCOUNT_ID: '123e4567-e89b-12d3-a456-426614174001',
+        DOCUSIGN_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----',
+        DOCUSIGN_API_BASE_PATH: 'https://attacker.example/restapi',
+        DOCUSIGN_OAUTH_BASE_PATH: 'https://account-d.docusign.com',
+        DOCUSIGN_CONNECT_HMAC_SECRET: 'h'.repeat(32),
+      }),
+    ).toThrow('DOCUSIGN_API_BASE_PATH must be an HTTPS DocuSign API URL');
+  });
 });

@@ -23,11 +23,18 @@ function serviceWith(
   transaction: Record<string, unknown>,
   overrides: Record<string, unknown> = {},
 ) {
+  const { docusign: docusignOverrides, ...prismaOverrides } = overrides;
   const prisma = {
     $transaction: vi.fn(async (callback: (tx: never) => Promise<unknown>) =>
       callback(transaction as never),
     ),
-    ...overrides,
+    ...prismaOverrides,
+    tenantLeaseOnboarding: {
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      ...(prismaOverrides.tenantLeaseOnboarding as
+        | Record<string, unknown>
+        | undefined),
+    },
   };
   const email = { send: vi.fn().mockResolvedValue(undefined) };
   const notifications = {
@@ -40,7 +47,26 @@ function serviceWith(
       key === 'WEB_APP_URL' ? 'https://app.example.test' : undefined,
     getOrThrow: () => 'https://app.example.test',
   };
-  const pdf = { renderDocument: vi.fn().mockResolvedValue(Buffer.from('pdf')) };
+  const pdf = {
+    renderDocument: vi.fn().mockResolvedValue(Buffer.from('pdf')),
+    renderLeaseAgreement: vi.fn().mockResolvedValue(Buffer.from('pdf')),
+  };
+  const docusign = {
+    isConfigured: vi.fn().mockReturnValue(true),
+    createEnvelope: vi.fn().mockResolvedValue('envelope-1'),
+    createRecipientView: vi.fn().mockResolvedValue('https://sign.example.test'),
+    getEnvelopeStatus: vi.fn().mockResolvedValue('completed'),
+    getCompletedRecipient: vi.fn().mockResolvedValue({
+      clientUserId: 'onboarding-1',
+      email: 'alex@example.test',
+      name: 'Alex Tenant',
+      signedAt: new Date(),
+    }),
+    getCompletedDocument: vi.fn().mockResolvedValue(Buffer.from('%PDF-')),
+    voidEnvelope: vi.fn().mockResolvedValue(undefined),
+    verifyConnectSignature: vi.fn().mockReturnValue(true),
+    ...(docusignOverrides as Record<string, unknown> | undefined),
+  };
   return {
     service: new TenantLeaseOnboardingService(
       prisma as unknown as PrismaService,
@@ -49,11 +75,13 @@ function serviceWith(
       pdf as unknown as PdfService,
       undefined,
       notifications as unknown as NotificationsService,
+      docusign as never,
     ),
     prisma,
     email,
     pdf,
     notifications,
+    docusign,
   };
 }
 
@@ -96,13 +124,13 @@ function completeAgreementFields(): LeaseAgreementFieldsInput {
 }
 
 describe('TenantLeaseOnboardingService', () => {
-  it('renders the latest generated agreement for a manager to view', async () => {
+  it('returns the latest generated agreement data for the manager reader', async () => {
     const snapshot = {
       version: 2,
       agreement: {
         tenant: { legalName: 'Alex Tenant', phone: '+250711111111' },
         property: { name: 'Main Property', address: '1 Main Street' },
-        rentalSpace: { label: 'Unit 4' },
+        rentalSpace: { id: 'unit-4', label: 'Unit 4' },
         lease: {
           startDate: '2027-01-01',
           endDate: '2027-12-31',
@@ -119,13 +147,17 @@ describe('TenantLeaseOnboardingService', () => {
     });
 
     await expect(
-      service.getManagerAgreementDocument(
+      service.getManagerAgreementData(
         'organisation-1',
         'manager-1',
         MembershipRole.OWNER,
         'lease-1',
       ),
-    ).resolves.toEqual(Buffer.from('pdf'));
+    ).resolves.toMatchObject({
+      landlordName: 'Alex Landlord',
+      tenantName: 'Alex Tenant',
+      premises: 'Main Property · Unit 4',
+    });
 
     expect(findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -142,11 +174,7 @@ describe('TenantLeaseOnboardingService', () => {
         },
       }),
     );
-    expect(pdf.renderDocument).toHaveBeenCalledWith(
-      'Lease agreement — version 2',
-      expect.any(Array),
-      expect.any(Object),
-    );
+    expect(pdf.renderLeaseAgreement).not.toHaveBeenCalled();
   });
 
   it('validates conditional fields and renders a read-only agreement preview', async () => {
@@ -215,31 +243,17 @@ describe('TenantLeaseOnboardingService', () => {
           },
         },
       }),
-    ).resolves.toEqual(Buffer.from('pdf'));
-    expect(pdf.renderDocument).toHaveBeenLastCalledWith(
-      'Residential Rental Agreement — Draft Preview',
-      expect.arrayContaining([
-        expect.objectContaining({
-          heading: 'ARTICLE 4 — Utilities, occupancy and house rules',
-          body: expect.stringMatching(
-            /Garbage collection: Landlord[\s\S]*Solar power: Landlord/,
-          ),
-        }),
-      ]),
-      expect.any(Object),
-    );
+    ).resolves.toMatchObject({
+      landlordUtilities: expect.arrayContaining(['Solar power']),
+    });
 
     await expect(
       service.preview('organisation-1', 'manager-1', MembershipRole.OWNER, input),
-    ).resolves.toEqual(Buffer.from('pdf'));
-    expect(pdf.renderDocument).toHaveBeenCalledWith(
-      'Residential Rental Agreement — Draft Preview',
-      expect.arrayContaining([
-        expect.objectContaining({ heading: 'ARTICLE 1 — Fixed lease term' }),
-        expect.objectContaining({ heading: 'Legal review notice' }),
-      ]),
-      expect.any(Object),
-    );
+    ).resolves.toMatchObject({
+      leaseStart: expect.any(String),
+      leaseEnd: expect.any(String),
+    });
+    expect(pdf.renderLeaseAgreement).not.toHaveBeenCalled();
     expect(propertyModel.findFirst).toHaveBeenCalledTimes(2);
   });
 
@@ -503,7 +517,10 @@ describe('TenantLeaseOnboardingService', () => {
     expect(email.send.mock.calls[0][2]).not.toContain(savedHash);
     expect(email.send.mock.calls[0][3]).toContain('Monthly rent');
     expect(email.send.mock.calls[0][3]).toContain(
-      'Review Your Lease Agreement',
+      'Sign In to PropEase',
+    );
+    expect(email.send.mock.calls[0][3]).toContain(
+      'review the full agreement securely',
     );
   });
 
@@ -596,12 +613,15 @@ describe('TenantLeaseOnboardingService', () => {
     expect(email.send).toHaveBeenCalledWith(
       'alex@example.test',
       'Your Lease Agreement for Standalone house',
-      expect.stringContaining('/tenant-lease-review?token='),
-      expect.stringContaining('Review Your Lease Agreement'),
+      expect.stringContaining('/tenant-login?email=alex%40example.test'),
+      expect.stringContaining('Sign In to PropEase'),
+    );
+    expect(email.send.mock.calls[0][2]).toContain(
+      'Review the full agreement: https://app.example.test/tenant-lease-review?token=',
     );
   });
 
-  it('records an acceptance and manager notification without recording payment', async () => {
+  it('records a DocuSign acceptance and manager notification without recording payment', async () => {
     const now = new Date();
     const futureStartDate = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
@@ -613,6 +633,8 @@ describe('TenantLeaseOnboardingService', () => {
       managerUserId: 'manager-1',
       responseAt: null,
       expiresAt: new Date(Date.now() + 60_000),
+      docusignEnvelopeId: 'envelope-1',
+      docusignStatus: 'completed',
       lease: {
         id: 'lease-1',
         tenancyId: 'tenancy-1',
@@ -621,7 +643,7 @@ describe('TenantLeaseOnboardingService', () => {
         endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
         tenancy: {
           id: 'tenancy-1',
-          tenant: { legalName: 'Alex Tenant' },
+          tenant: { legalName: 'Alex Tenant', email: 'alex@example.test' },
           property: { organisationId: 'organisation-1' },
         },
       },
@@ -658,23 +680,10 @@ describe('TenantLeaseOnboardingService', () => {
     await expect(
       service.respond('a-secret-token', {
         response: TenantLeaseReviewAction.ACCEPTED,
-        signatureName: 'Other Person',
-        signatureConsent: true,
       }),
-    ).rejects.toThrow('must match the tenant name');
-    await expect(
-      service.respond('a-secret-token', {
-        response: TenantLeaseReviewAction.ACCEPTED,
-        signatureName: 'Alex Tenant',
-        signatureConsent: false,
-      }),
-    ).rejects.toThrow('confirm that you intend to sign');
+    ).rejects.toThrow('completed through DocuSign');
 
-    const result = await service.respond('a-secret-token', {
-      response: TenantLeaseReviewAction.ACCEPTED,
-      signatureName: 'Alex Tenant',
-      signatureConsent: true,
-    });
+    const result = await service.completeDocuSignSigning('a-secret-token');
 
     expect(result).toMatchObject({
       leaseId: 'lease-1',
@@ -698,10 +707,12 @@ describe('TenantLeaseOnboardingService', () => {
           leaseId: 'lease-1',
           version: 2,
           agreement: expect.objectContaining({
-            execution: {
+            execution: expect.objectContaining({
               tenantSignatureName: 'Alex Tenant',
               tenantSignedAt: expect.any(String),
-            },
+              signatureProvider: 'DOCUSIGN',
+              docusignEnvelopeId: 'envelope-1',
+            }),
           }),
         }),
       }),
@@ -743,6 +754,8 @@ describe('TenantLeaseOnboardingService', () => {
       managerUserId: 'manager-1',
       responseAt: null,
       expiresAt: new Date(Date.now() + 60_000),
+      docusignEnvelopeId: 'envelope-1',
+      docusignStatus: 'completed',
       lease: {
         id: 'lease-amendment-1',
         amendsLeaseId: 'lease-current',
@@ -752,7 +765,7 @@ describe('TenantLeaseOnboardingService', () => {
         endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
         tenancy: {
           id: 'tenancy-1',
-          tenant: { legalName: 'Alex Tenant' },
+          tenant: { legalName: 'Alex Tenant', email: 'alex@example.test' },
           property: { organisationId: 'organisation-1' },
         },
       },
@@ -790,11 +803,7 @@ describe('TenantLeaseOnboardingService', () => {
       },
     });
 
-    const result = await service.respond('a-secret-token', {
-      response: TenantLeaseReviewAction.ACCEPTED,
-      signatureName: 'Alex Tenant',
-      signatureConsent: true,
-    });
+    const result = await service.completeDocuSignSigning('a-secret-token');
 
     expect(result.status).toBe(LeaseStatus.ACTIVE);
     expect(tx.lease.updateMany).toHaveBeenCalledTimes(2);
@@ -827,6 +836,8 @@ describe('TenantLeaseOnboardingService', () => {
       managerUserId: 'manager-1',
       responseAt: null,
       expiresAt: new Date(Date.now() + 60_000),
+      docusignEnvelopeId: 'envelope-1',
+      docusignStatus: 'completed',
       lease: {
         id: 'lease-amendment-1',
         amendsLeaseId: 'lease-current',
@@ -836,7 +847,7 @@ describe('TenantLeaseOnboardingService', () => {
         endDate: new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), now.getUTCDate())),
         tenancy: {
           id: 'tenancy-1',
-          tenant: { legalName: 'Alex Tenant' },
+          tenant: { legalName: 'Alex Tenant', email: 'alex@example.test' },
           property: { organisationId: 'organisation-1' },
         },
       },
@@ -871,11 +882,7 @@ describe('TenantLeaseOnboardingService', () => {
       },
     });
 
-    const result = await service.respond('a-secret-token', {
-      response: TenantLeaseReviewAction.ACCEPTED,
-      signatureName: 'Alex Tenant',
-      signatureConsent: true,
-    });
+    const result = await service.completeDocuSignSigning('a-secret-token');
 
     expect(result.status).toBe(LeaseStatus.TENANT_ACCEPTED);
     expect(tx.lease.updateMany).toHaveBeenCalledTimes(1);
@@ -1114,7 +1121,7 @@ describe('TenantLeaseOnboardingService', () => {
     });
   });
 
-  it('updates unit rentAmount and depositAmount when a tenant accepts a lease offer and sends notification emails', async () => {
+  it('updates unit rentAmount and depositAmount after a DocuSign signature and sends notification emails', async () => {
     const now = new Date();
     const today = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
@@ -1126,6 +1133,8 @@ describe('TenantLeaseOnboardingService', () => {
       managerUserId: 'manager-1',
       responseAt: null,
       expiresAt: new Date(Date.now() + 60_000),
+      docusignEnvelopeId: 'envelope-1',
+      docusignStatus: 'completed',
       manager: { id: 'manager-1', email: 'manager@example.test', name: 'Alice Manager' },
       lease: {
         id: 'lease-unit-1',
@@ -1197,17 +1206,20 @@ describe('TenantLeaseOnboardingService', () => {
       leaseAgreementSnapshot: { create: vi.fn().mockResolvedValue({}) },
       notification: { create: vi.fn().mockResolvedValue({ id: 'notification-1' }) },
     };
-    const { service, email, notifications, prisma } = serviceWith(tx, {
+    const { service, email, notifications, prisma, docusign } = serviceWith(tx, {
       tenantLeaseOnboarding: {
         findUnique: vi.fn().mockResolvedValue(onboarding),
       },
     });
-
-    const result = await service.respond('a-secret-token', {
-      response: TenantLeaseReviewAction.ACCEPTED,
-      signatureName: 'Bob Tenant',
-      signatureConsent: true,
+    docusign.getCompletedRecipient.mockResolvedValue({
+      clientUserId: 'onboarding-unit-1',
+      email: 'bob@example.test',
+      name: 'Bob Tenant',
+      signedAt: new Date(),
     });
+    email.send.mockRejectedValueOnce(new Error('Manager mailbox unavailable'));
+
+    const result = await service.completeDocuSignSigning('a-secret-token');
 
     expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
       isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -1237,8 +1249,9 @@ describe('TenantLeaseOnboardingService', () => {
     );
     expect(email.send).toHaveBeenCalledWith(
       'bob@example.test',
-      expect.stringContaining('Lease confirmed: Hilltop Plaza'),
-      expect.any(String),
+      expect.stringContaining('Your lease has been activated for Hilltop Plaza'),
+      expect.stringContaining('Sign in to PropEase: https://app.example.test/tenant-login?email=bob%40example.test'),
+      expect.stringContaining('>Sign in</a>'),
     );
     expect(tx.inspection.createMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1253,5 +1266,95 @@ describe('TenantLeaseOnboardingService', () => {
     );
     expect(notifications.createInApp).toHaveBeenCalledOnce();
     expect(notifications.sendDirectEmail).toHaveBeenCalledOnce();
+  });
+
+  it('creates one embedded signing session and returns a lease-review redirect', async () => {
+    const onboarding = {
+      id: 'onboarding-1',
+      leaseId: 'lease-1',
+      responseAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      docusignEnvelopeId: null,
+      docusignStatus: null,
+      lease: {
+        status: LeaseStatus.PENDING_TENANT_REVIEW,
+        tenancy: {
+          tenant: { legalName: 'Alex Tenant', email: 'alex@example.test' },
+        },
+      },
+      snapshots: [{ version: 1, agreement: { lease: {} } }],
+    };
+    const { service, docusign, pdf } = serviceWith({}, {
+      tenantLeaseOnboarding: {
+        findUnique: vi.fn().mockResolvedValue(onboarding),
+      },
+    });
+
+    await expect(
+      service.startDocuSignSigning('a-secret-token'),
+    ).resolves.toMatchObject({ signingUrl: 'https://sign.example.test' });
+
+    expect(docusign.createEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        onboardingId: 'onboarding-1',
+        tenantName: 'Alex Tenant',
+        tenantEmail: 'alex@example.test',
+        document: Buffer.from('pdf'),
+      }),
+    );
+    expect(pdf.renderLeaseAgreement).toHaveBeenCalledWith(
+      expect.any(Object),
+      { docusignAnchor: true },
+    );
+    expect(docusign.createRecipientView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        onboardingId: 'onboarding-1',
+        returnUrl: expect.stringContaining('docusign=completed'),
+      }),
+    );
+  });
+
+  it('updates envelope status only for HMAC-verified DocuSign Connect events', async () => {
+    const update = vi.fn().mockResolvedValue({});
+    const findUnique = vi.fn().mockResolvedValue({
+      id: 'onboarding-1',
+      docusignStatus: 'sent',
+    });
+    const { service, docusign } = serviceWith({}, {
+      tenantLeaseOnboarding: { findUnique, update },
+    });
+    const rawBody = Buffer.from(
+      JSON.stringify({
+        data: {
+          envelopeSummary: {
+            envelopeId: 'envelope-1',
+            status: 'EnvelopeCompleted',
+          },
+        },
+      }),
+    );
+
+    await expect(
+      service.handleDocuSignConnect(rawBody, {
+        'x-docusign-signature-1': 'verified',
+      }),
+    ).resolves.toEqual({ received: true, matched: true });
+
+    expect(docusign.verifyConnectSignature).toHaveBeenCalledWith(
+      rawBody,
+      expect.objectContaining({ 'x-docusign-signature-1': 'verified' }),
+    );
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'onboarding-1' },
+        data: expect.objectContaining({ docusignStatus: 'completed' }),
+      }),
+    );
+
+    docusign.verifyConnectSignature.mockReturnValue(false);
+    await expect(
+      service.handleDocuSignConnect(rawBody, {}),
+    ).rejects.toThrow('webhook signature is invalid');
+    expect(update).toHaveBeenCalledTimes(1);
   });
 });

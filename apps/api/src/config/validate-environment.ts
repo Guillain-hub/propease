@@ -174,6 +174,103 @@ export function validateEnvironment(
     }
   }
 
+  const docusignKeys = [
+    "DOCUSIGN_INTEGRATION_KEY",
+    "DOCUSIGN_USER_ID",
+    "DOCUSIGN_ACCOUNT_ID",
+    "DOCUSIGN_PRIVATE_KEY",
+    "DOCUSIGN_API_BASE_PATH",
+    "DOCUSIGN_OAUTH_BASE_PATH",
+    "DOCUSIGN_CONNECT_HMAC_SECRET",
+  ];
+  const configuredDocusignKeys = docusignKeys.filter(
+    (key) =>
+      typeof environment[key] === "string" &&
+      String(environment[key]).trim(),
+  );
+  if (
+    configuredDocusignKeys.length > 0 &&
+    configuredDocusignKeys.length !== docusignKeys.length
+  ) {
+    throw new Error(
+      `DocuSign requires ${docusignKeys.join(", ")} to be configured together`,
+    );
+  }
+  if (configuredDocusignKeys.length) {
+    for (const key of ["DOCUSIGN_USER_ID", "DOCUSIGN_ACCOUNT_ID"]) {
+      if (
+        typeof environment[key] !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          environment[key],
+        )
+      ) {
+        throw new Error(`${key} must be a valid UUID`);
+      }
+    }
+
+    const privateKey = String(environment.DOCUSIGN_PRIVATE_KEY).replace(
+      /\\n/g,
+      "\n",
+    );
+    if (
+      !privateKey.includes("-----BEGIN PRIVATE KEY-----") &&
+      !privateKey.includes("-----BEGIN RSA PRIVATE KEY-----")
+    ) {
+      throw new Error(
+        "DOCUSIGN_PRIVATE_KEY must be a PEM-encoded RSA private key",
+      );
+    }
+    if (String(environment.DOCUSIGN_CONNECT_HMAC_SECRET).length < 32) {
+      throw new Error(
+        "DOCUSIGN_CONNECT_HMAC_SECRET must be at least 32 characters long",
+      );
+    }
+
+    try {
+      const apiBasePath = new URL(
+        String(environment.DOCUSIGN_API_BASE_PATH),
+      );
+      if (
+        apiBasePath.protocol !== "https:" ||
+        !/\.docusign\.(net|eu|com\.au)$/i.test(apiBasePath.hostname) ||
+        apiBasePath.pathname.replace(/\/+$/, "") !== "/restapi" ||
+        apiBasePath.username ||
+        apiBasePath.password ||
+        apiBasePath.search ||
+        apiBasePath.hash
+      ) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error(
+        "DOCUSIGN_API_BASE_PATH must be an HTTPS DocuSign API URL ending in /restapi",
+      );
+    }
+
+    try {
+      const oauthBasePath = new URL(
+        String(environment.DOCUSIGN_OAUTH_BASE_PATH),
+      );
+      if (
+        oauthBasePath.protocol !== "https:" ||
+        !["account-d.docusign.com", "account.docusign.com"].includes(
+          oauthBasePath.hostname.toLowerCase(),
+        ) ||
+        oauthBasePath.pathname !== "/" ||
+        oauthBasePath.username ||
+        oauthBasePath.password ||
+        oauthBasePath.search ||
+        oauthBasePath.hash
+      ) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error(
+        "DOCUSIGN_OAUTH_BASE_PATH must be https://account-d.docusign.com or https://account.docusign.com",
+      );
+    }
+  }
+
   return {
     ...environment,
     PORT: port,
@@ -188,5 +285,19 @@ export function validateEnvironment(
     ...(s3Endpoint ? { S3_ENDPOINT: s3Endpoint.replace(/\/+$/, "") } : {}),
     ...(s3AccessKeyId ? { S3_ACCESS_KEY_ID: s3AccessKeyId } : {}),
     ...(s3SecretAccessKey ? { S3_SECRET_ACCESS_KEY: s3SecretAccessKey } : {}),
+    ...(configuredDocusignKeys.length
+      ? {
+          DOCUSIGN_PRIVATE_KEY: String(environment.DOCUSIGN_PRIVATE_KEY).replace(
+            /\\n/g,
+            "\n",
+          ),
+          DOCUSIGN_API_BASE_PATH: String(
+            environment.DOCUSIGN_API_BASE_PATH,
+          ).replace(/\/+$/, ""),
+          DOCUSIGN_OAUTH_BASE_PATH: String(
+            environment.DOCUSIGN_OAUTH_BASE_PATH,
+          ).replace(/\/+$/, ""),
+        }
+      : {}),
   };
 }

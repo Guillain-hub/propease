@@ -13,7 +13,10 @@ describe('EmailService', () => {
   });
 
   it('sends email using authenticated SMTP with transport security', async () => {
-    const sendMail = vi.fn().mockResolvedValue({});
+    const sendMail = vi.fn().mockResolvedValue({
+      accepted: ['person@example.com'],
+      rejected: [],
+    });
     const close = vi.fn();
     vi.mocked(nodemailer.createTransport).mockReturnValue({
       sendMail,
@@ -49,6 +52,34 @@ describe('EmailService', () => {
       subject: 'Subject',
       text: 'Message',
     });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('fails when the SMTP server rejects the recipient', async () => {
+    const sendMail = vi.fn().mockResolvedValue({
+      accepted: [],
+      rejected: ['person@example.com'],
+    });
+    const close = vi.fn();
+    vi.mocked(nodemailer.createTransport).mockReturnValue({
+      sendMail,
+      close,
+    } as unknown as ReturnType<typeof nodemailer.createTransport>);
+    const config = {
+      get: (key: string) =>
+        ({
+          SMTP_HOST: 'smtp.example.com',
+          SMTP_PORT: '587',
+          SMTP_USERNAME: 'smtp-user',
+          SMTP_PASSWORD: 'smtp-password',
+          EMAIL_FROM_ADDRESS: 'security@example.com',
+        })[key],
+    };
+    const service = new EmailService(config as ConfigService);
+
+    await expect(
+      service.send('person@example.com', 'Subject', 'Message'),
+    ).rejects.toThrow('SMTP server did not accept the email recipient');
     expect(close).toHaveBeenCalledOnce();
   });
 

@@ -417,6 +417,7 @@ export function TenantPortal() {
   const [editingRequestId, setEditingRequestId] = useState("");
   const [activeInspectionId, setActiveInspectionId] = useState("");
   const [paymentReportPeriod, setPaymentReportPeriod] = useState(() => new Date().toISOString().slice(0, 7));
+  const [paymentReportAmount, setPaymentReportAmount] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("BANK_TRANSFER");
   const [busy, setBusy] = useState(false);
   const [requestFiles, setRequestFiles] = useState<File[]>([]);
@@ -638,6 +639,14 @@ export function TenantPortal() {
       report.rentPeriod === paymentReportPeriod &&
       report.status !== "REJECTED",
   );
+
+  function paymentAmountForPeriod(period: string) {
+    const charge = tenancy?.rentCharges.find(
+      (item) => item.period === period && item.status !== "VOID",
+    );
+    if (charge && Number(charge.balance) > 0) return charge.balance;
+    return lease?.rentAmount ?? tenancy?.unit?.rentAmount ?? "";
+  }
 
   function openInspection(inspection: PortalInspection) {
     setActiveInspectionId(inspection.id);
@@ -1112,6 +1121,7 @@ export function TenantPortal() {
 
   function openPayments() {
     setPaymentMethod("BANK_TRANSFER");
+    setPaymentReportAmount(paymentAmountForPeriod(paymentReportPeriod));
     setDrawer("payments");
   }
 
@@ -1899,10 +1909,14 @@ export function TenantPortal() {
                 <button type="button" className="tenant-portal-close" aria-label="Close payment report" onClick={() => setDrawer(null)}><X size={17} /></button>
               </header>
               <form className="tenant-portal-drawer-form tenant-portal-payment-report-form" onSubmit={(event) => void submitPaymentReport(event)}>
-                <label>Amount paid ({currency})<input name="amount" type="number" min="0.01" step="0.01" required /></label>
+                <label>Amount paid ({currency})<input name="amount" type="number" min={currency === "RWF" ? "1" : "0.01"} step={currency === "RWF" ? "1" : "0.01"} value={paymentReportAmount} onChange={(event) => setPaymentReportAmount(event.currentTarget.value)} required /></label>
                 <div className="tenant-portal-form-row">
                   <label>Payment date<input name="receivedAt" type="date" max={new Date().toISOString().slice(0, 10)} required /></label>
-                  <label>Rent month<input name="rentPeriod" type="month" value={paymentReportPeriod} onChange={(event) => setPaymentReportPeriod(event.currentTarget.value)} required /></label>
+                  <label>Rent month<input name="rentPeriod" type="month" value={paymentReportPeriod} onChange={(event) => {
+                    const period = event.currentTarget.value;
+                    setPaymentReportPeriod(period);
+                    setPaymentReportAmount(paymentAmountForPeriod(period));
+                  }} required /></label>
                 </div>
                 <fieldset className="tenant-portal-payment-method-field">
                   <legend>Payment Method</legend>

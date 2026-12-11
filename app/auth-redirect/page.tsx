@@ -27,14 +27,23 @@ export default function AuthRedirectPage() {
 
         const user = profileResponse.user;
         if (tenantEntry) {
+          if (user?.hasTenantAccess !== true) {
+            router.replace("/login?flow=tenant&noAccess=1");
+            return;
+          }
+          const providers = Array.isArray(user.providers) ? user.providers : [];
           router.replace(
-            user?.hasTenantAccess === true
-              ? "/tenant"
-              : "/login?flow=tenant&noAccess=1",
+            !providers.includes("EMAIL_PASSWORD")
+              ? "/tenant/set-password"
+              : "/tenant",
           );
           return;
         }
-        if (user?.onboardingCompleted === false || user?.role == null) {
+        if (
+          user?.pendingInvitation ||
+          user?.onboardingCompleted === false ||
+          user?.role == null
+        ) {
           router.replace("/onboarding");
           return;
         }

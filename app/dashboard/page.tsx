@@ -18,6 +18,7 @@ import {
   LayoutDashboard,
   Menu,
   Plus,
+  RefreshCw,
   Receipt,
   Settings,
   Sparkles,
@@ -29,6 +30,7 @@ import { useEffect, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { LandlordSectionWorkspace } from "@/components/landlord-section-workspace";
 import { useAuthenticatedUser, type AuthUser } from "@/components/auth-user-context";
+import { dashboardEndpointLabel, reportDashboardPerformance } from "@/components/dashboard-performance";
 
 type User = AuthUser;
 type Organisation = {
@@ -146,22 +148,44 @@ function requestJson<T>(path: string): Promise<T> {
   const existing = inFlightJsonRequests.get(path);
   if (existing) return existing as Promise<T>;
 
+  const startedAt = performance.now();
+  reportDashboardPerformance("dashboard-api-request-start", {
+    endpoint: dashboardEndpointLabel(path),
+  });
   const request = (async () => {
-    const response = await fetch(`${apiBaseUrl}${path}`, {
-      credentials: "include",
-    });
-    if (!response.ok) {
-      const body = (await response.json().catch(() => undefined)) as
-        | ApiError
-        | undefined;
-      const message = Array.isArray(body?.message)
-        ? body.message.join(". ")
-        : body?.message;
-      throw Object.assign(new Error(message || "Request failed"), {
-        status: response.status,
+    let status: number | undefined;
+    try {
+      const response = await fetch(`${apiBaseUrl}${path}`, {
+        credentials: "include",
       });
+      status = response.status;
+      if (!response.ok) {
+        const body = (await response.json().catch(() => undefined)) as
+          | ApiError
+          | undefined;
+        const message = Array.isArray(body?.message)
+          ? body.message.join(". ")
+          : body?.message;
+        throw Object.assign(new Error(message || "Request failed"), {
+          status: response.status,
+        });
+      }
+      const body = (await response.json()) as T;
+      reportDashboardPerformance("dashboard-api-request-finish", {
+        endpoint: dashboardEndpointLabel(path),
+        status,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return body;
+    } catch (requestError) {
+      reportDashboardPerformance("dashboard-api-request-finish", {
+        endpoint: dashboardEndpointLabel(path),
+        status: status ?? 0,
+        failed: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      throw requestError;
     }
-    return (await response.json()) as T;
   })();
   inFlightJsonRequests.set(path, request);
   const clearRequest = () => {
@@ -242,6 +266,9 @@ export default function DashboardPage() {
   }, [routePropertyId]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [profileImageUrl, setProfileImageUrl] = useState<string | null>(null);
+  const [profileImageError, setProfileImageError] = useState<string | null>(null);
+  const [failedProfileImageUrl, setFailedProfileImageUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeSection, setActiveSection] = useState<DashboardSection>("Properties");
   const [propertySearchQuery, setPropertySearchQuery] = useState("");
@@ -252,6 +279,34 @@ export default function DashboardPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const authenticatedUserId = authenticatedUser?.id;
+
+  useEffect(() => {
+    let active = true;
+    if (!authenticatedUserId) return;
+
+    setProfileImageUrl(null);
+    setFailedProfileImageUrl(null);
+    setProfileImageError(null);
+    void requestJson<{ downloadUrl: string | null }>(
+      "/auth/profile/avatar/download-url",
+    )
+      .then(({ downloadUrl }) => {
+      if (active) {
+        setProfileImageUrl(downloadUrl);
+        setProfileImageError(null);
+      }
+      })
+      .catch((requestError: unknown) => {
+        if (!active) return;
+        setProfileImageError("Profile picture could not be loaded.");
+        console.error("Could not load the profile picture.", requestError);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authenticatedUserId]);
 
   useEffect(() => {
     if (!navigationOpen) return;
@@ -273,6 +328,14 @@ export default function DashboardPage() {
     let active = true;
 
     async function loadDashboard() {
+      const navigation = performance.getEntriesByType("navigation")[0] as
+        | PerformanceNavigationTiming
+        | undefined;
+      reportDashboardPerformance("dashboard-parent-load-start", {
+        navigationTtfbMs: navigation
+          ? Math.round(navigation.responseStart - navigation.requestStart)
+          : 0,
+      });
       try {
         if (!authenticatedUser) {
           throw new Error("We couldn't verify your account. Please sign in again.");
@@ -295,13 +358,9 @@ export default function DashboardPage() {
         const organisation = membership?.organisation ?? null;
         const role = membership?.role ?? "";
         const loadPortfolioOverview = ["OWNER", "ADMIN", "MANAGER"].includes(role);
-        let propertiesRequest: Promise<{ properties: Property[] }> = Promise.resolve({ properties: [] });
         let overviewRequest: Promise<ActivityData | null> = Promise.resolve(null);
         let subscriptionRequest: Promise<DashboardData["subscription"]> = Promise.resolve(null);
         if (organisation && loadPortfolioOverview) {
-          propertiesRequest = requestJson<{ properties: Property[] }>(
-            `/organisations/${organisation.id}/properties`,
-          );
           overviewRequest = requestJson<ActivityData>(
             `/organisations/${organisation.id}/landlord/activity`,
           );
@@ -311,10 +370,11 @@ export default function DashboardPage() {
             );
           }
         }
-        const [{ invitations }, { properties }] = await Promise.all([
-          requestJson<{ invitations: Invitation[] }>("/organisations/invitations"),
-          propertiesRequest,
-        ]);
+        const invitations = organisation
+          ? []
+          : (await requestJson<{ invitations: Invitation[] }>(
+              "/organisations/invitations",
+            )).invitations;
 
         if (active) {
           if (!sectionInitialized.current) {
@@ -329,12 +389,15 @@ export default function DashboardPage() {
             user: currentUser.user,
             organisation,
             role: membership?.role ?? "",
-            properties,
+            properties: [],
             subscription: null,
             overview: null,
             invitations,
           });
           setLoading(false);
+          reportDashboardPerformance("dashboard-shell-ready", {
+            hasOrganisation: Boolean(organisation),
+          });
         }
 
         const [overview, subscription] = await Promise.all([
@@ -345,6 +408,10 @@ export default function DashboardPage() {
           setData((current) =>
             current ? { ...current, overview, subscription } : current,
           );
+          reportDashboardPerformance("dashboard-secondary-data-rendered", {
+            hasActivity: overview !== null,
+            hasSubscription: subscription !== null,
+          });
         }
       } catch (requestError) {
         if (!active) return;
@@ -371,6 +438,14 @@ export default function DashboardPage() {
       active = false;
     };
   }, [authenticatedUser, router, refreshKey]);
+
+  useEffect(() => {
+    if (loading) {
+      reportDashboardPerformance("dashboard-loading-placeholder-visible");
+    } else {
+      reportDashboardPerformance("dashboard-loading-placeholder-removed");
+    }
+  }, [loading]);
 
   async function logOut() {
     setIsLoggingOut(true);
@@ -442,6 +517,12 @@ export default function DashboardPage() {
   });
   const canManageWorkspaceSettings = ["OWNER", "ADMIN"].includes(data.role);
   const canCreateProperties = ["OWNER", "ADMIN"].includes(data.role);
+  const userInitials = data.user.name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part.charAt(0).toUpperCase())
+    .join("") || "U";
 
   return (
     <div className="landlord-dashboard">
@@ -502,7 +583,7 @@ export default function DashboardPage() {
       </aside>
 
       <div className="landlord-main">
-        <header className="landlord-topbar">
+        <header className={`landlord-topbar${activeSection === "Settings" ? " is-settings-topbar" : ""}`}>
           <div className="dashboard-topbar-leading">
             <button
               className="dashboard-menu-button"
@@ -517,7 +598,7 @@ export default function DashboardPage() {
             <Image
               className="dashboard-topbar-logo"
               src="/images/new logo.png"
-              alt="PropEase"
+              alt="PropEase — Your Properties. Your Tenants. One Easy System."
               width={400}
               height={133}
               priority
@@ -535,6 +616,33 @@ export default function DashboardPage() {
             </span>
           )}
           <div className="dashboard-topbar-actions">
+            {activeSection === "Settings" ? (
+              <>
+                <button
+                  className="settings-topbar-refresh"
+                  type="button"
+                  onClick={() => setRefreshKey((key) => key + 1)}
+                  disabled={loading}
+                >
+                  <RefreshCw size={15} aria-hidden="true" />
+                  Refresh
+                </button>
+                <span className="settings-topbar-user">
+                  <span className="settings-topbar-avatar">
+                    {profileImageUrl && profileImageUrl !== failedProfileImageUrl ? (
+                      <img
+                        src={profileImageUrl}
+                        alt=""
+                        onError={() => setFailedProfileImageUrl(profileImageUrl)}
+                      />
+                    ) : userInitials}
+                  </span>
+                  <span className="settings-topbar-email">{data.user.email}</span>
+                  <span className="settings-topbar-role">{data.role.replace(/_/g, " ")}</span>
+                </span>
+              </>
+            ) : (
+              <>
             <div className="dashboard-popover-anchor">
               <button
                 className={`dashboard-icon-button${notificationsOpen ? " is-open" : ""}`}
@@ -564,7 +672,15 @@ export default function DashboardPage() {
                 aria-expanded={profileOpen}
                 onClick={() => { setProfileOpen((open) => !open); setNotificationsOpen(false); }}
               >
-                <span className="dashboard-user-avatar">{data.user.name.slice(0, 1).toUpperCase()}</span>
+                <span className="dashboard-user-avatar">
+                  {profileImageUrl && profileImageUrl !== failedProfileImageUrl ? (
+                    <img
+                      src={profileImageUrl}
+                      alt=""
+                      onError={() => setFailedProfileImageUrl(profileImageUrl)}
+                    />
+                  ) : userInitials}
+                </span>
                 <ChevronDown size={15} />
               </button>
               {profileOpen && (
@@ -584,10 +700,12 @@ export default function DashboardPage() {
                 </div>
               )}
             </div>
+              </>
+            )}
           </div>
         </header>
 
-        <div className={`landlord-content${activeSection === "Properties" ? " is-property-command-center" : ""}`}>
+        <div className={`landlord-content${activeSection === "Properties" ? " is-property-command-center" : ""}${activeSection === "Settings" ? " is-settings-content" : ""}`}>
           {!data.organisation ? (
             <PendingInvitations
               invitations={data.invitations}
@@ -606,6 +724,12 @@ export default function DashboardPage() {
               currency={data.organisation?.currency ?? "RWF"}
               role={data.role}
               userId={data.user.id}
+              profileImageUrl={profileImageUrl}
+              profileImageError={profileImageError}
+              onProfileImageUrlChange={(url) => {
+                setProfileImageUrl(url);
+                setProfileImageError(null);
+              }}
               portfolioPropertyId={portfolioPropertyId}
               onPortfolioPropertyChange={setPortfolioPropertyId}
               initialPropertySearch={propertySearchQuery}

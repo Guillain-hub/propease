@@ -80,3 +80,57 @@ These are targeted reductions in redundant auth and aggregate work. They do not 
 4. Re-run authenticated before/after tests multiple times with the same account, server build, API mode, and cache state; report medians and percentiles.
 5. Capture a sanitized Prisma error code/SQLSTATE for a controlled Google OAuth failure to establish its root cause. Do not log credentials, OAuth tokens, or raw user data.
 6. Avoid raising the Prisma pool limit until pooler capacity and database saturation have been measured.
+
+## Focused dashboard LCP image-discovery follow-up (December 7, 2026)
+
+### Identified LCP element and root cause
+
+The late LCP image on the authenticated `/dashboard` route is the PropEase brand logo, not a property photo. Its optimized browser URL is `/_next/image?url=%2Fimages%2Fnew%20logo.png&w=640&q=75`; it is rendered by `next/image`.
+
+The dashboard page already marked its own loading logo as `priority`, but that component is not rendered until after `AuthRouteGuard` completes `/auth/me`. While authentication was pending, the guard rendered only a text paragraph, so the browser could not discover the dashboard image. In a pre-fix authenticated browser trace, `/auth/me` took 4.825s, the logo request did not start until 9.975s after navigation began, and LCP was 10.068s. This matches the user-provided 9.64s trace and 8.952s resource-load delay; the image transfer itself was short.
+
+### Fix and verification
+
+The dashboard auth-check state now renders and prioritizes the same logo while still withholding all protected workspace data until access is verified. Next.js 15.5.29 emits an image preload with high fetch priority; the browser reports the preload link as the image request initiator. No tenant-specific data or signed image URL is exposed before authentication.
+
+In the same shared Chrome page after the change, the logo preload began 167ms after navigation response start, versus 8,336ms in the pre-fix trace. Its request took 177ms; the LCP candidate was recorded 1,138ms after navigation response start. No layout shifts were observed (CLS 0). The authenticated properties view continued to render with its existing data and photos. The dashboard also no longer waits for an unused parent properties list, and only requests invitations when the verified profile has no organisation membership.
+
+The post-change sample was taken during a slow Next.js development-server recompilation: navigation response start was 46.798s after navigation began. Therefore, its absolute LCP is not a valid production or warmed-server comparison, and the 2.5s end-to-end target is not claimed as achieved. The image-discovery delay itself was reduced to 167ms. The shared browser session subsequently expired, preventing another authenticated run under the same warmed conditions. Re-measure LCP in Chrome against a warmed production web build and production API with a valid test session before making an end-to-end target claim.
+
+- `npm run typecheck` passed.
+- `npm run build` passed with Next.js 15.5.29.
+- `git diff --check` passed.
+
+## Progressive Properties workspace follow-up (December 7, 2026)
+
+### Root cause
+
+The Properties workspace already launched its category requests concurrently, but collected them with `Promise.all` and committed their results only after every request completed. A single `loading` condition then replaced the whole workspace. Consequently, a fast properties response could be ready while the property names, KPIs, and ledger remained hidden behind the slowest unrelated endpoint. This was a frontend commit/render gate, not evidence that the requests themselves were sequential.
+
+### Changes
+
+- Merge each successful Properties response into workspace state as it arrives. Keep the existing authenticated route guard in front of all tenant-scoped requests; no shared or cross-tenant cache was added.
+- Keep the dashboard structure visible and gate each displayed value on its actual dependencies. In particular, rent figures wait for units, tenancies, leases, and charges, but not the separate tenant directory; tenant names and lease details have their own readiness gates.
+- Replace misleading zeroes and “All clear” values with dimension-stable placeholders while their inputs are pending, and show an explicit unavailable state with retry when the properties request fails.
+- Gate row actions until the data they consume is ready, so partially loaded records cannot open incomplete assignment, rent, or property-management workflows.
+- Add development-only navigation-relative milestones and per-request timing. Request logs include JSON parsing and network/HTTP failures, and use redacted endpoint labels rather than tenant payloads or identifiers.
+
+### Measurements
+
+Historical authenticated baseline: one earlier trace had the Properties fan-out begin around 7.7s after navigation and its final API response arrive around 20.3s. Because the old UI waited for that whole batch, property information was not revealed until the slowest response completed.
+
+After the change, authenticated browser measurements on a production Next.js build showed:
+
+| Milestone from dashboard navigation | Observed range |
+| --- | ---: |
+| First real property row visible | 3.5–4.0s |
+| Tenant information visible | 5.4–6.6s |
+| Rent information visible | 7.8–9.5s |
+| Alerts and all property placeholders cleared | 10.9–13.0s |
+| Warm document TTFB | 21–33ms |
+
+These are a small number of local browser reloads using the production **web** build and the existing development API, not a production-backend benchmark or a controlled load test. They are indicative rather than a strict apples-to-apples comparison with the historical run. The previously observed slow API tail remains: progressive rendering exposes completed data sooner but does not make the slowest endpoints or database work faster.
+
+Development traces also showed React Strict Mode invoking the load effect twice, but the in-flight GET map kept each workspace endpoint to one actual request per reload. The first property response was rendered immediately; later tenant/occupancy, rent, and operations milestones followed their respective API dependencies.
+
+The final production build and TypeScript check pass. A fresh authenticated browser run could not be completed after the last small readiness-dependency adjustment because the shared test session expired; the successful production timings above were captured immediately before that adjustment. No performance number is claimed for a production API build.

@@ -66,6 +66,8 @@ export class TenantLeaseCustomUtilityInput {
 }
 
 export class LeaseAgreementFieldsInput {
+  @IsOptional() @IsBoolean()
+  managementCompanyMode?: boolean;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(180)
   landlordName?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(80)
@@ -260,15 +262,6 @@ export class TenantLeaseReviewInput {
   @MaxLength(2000)
   message?: string;
 
-  @IsOptional()
-  @IsString()
-  @MinLength(2)
-  @MaxLength(180)
-  signatureName?: string;
-
-  @IsOptional()
-  @IsBoolean()
-  signatureConsent?: boolean;
 }
 
 export class TenantLeaseOfferUpdateTenantInput {

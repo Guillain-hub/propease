@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { dashboardEndpointLabel, reportDashboardPerformance } from "@/components/dashboard-performance";
 import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -39,6 +40,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Settings,
   Sparkles,
   ShieldCheck,
   Smartphone,
@@ -61,8 +63,8 @@ import {
 import type { LeaseAgreementDocumentData } from "./lease-agreement-document";
 import { LeaseAgreementDocumentReader } from "./lease-agreement-document-reader";
 import type { LeaseAgreementFormValues } from "./lease-agreement-fields";
-import { LeaseAgreementPdfPreview } from "./lease-agreement-pdf-preview";
 import { MaintenanceWorkspace } from "@/components/maintenance-workspace";
+import { SettingsPage } from "@/components/settings-page";
 import type { CreateMaintenanceInput } from "@/components/maintenance-workspace";
 import { UnitInspectionsWorkspace } from "@/components/unit-inspections-workspace";
 import { leaseActivationDay, nextMonthlyPaymentDate } from "@/utils/rent-payment-date";
@@ -601,6 +603,56 @@ function auditActionLabel(value: unknown): string {
     action.replace(/[._-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+function isSettingsSection(section: SectionName): boolean {
+  return section === "Settings";
+}
+
+type SettingsView = "profile" | "account" | "payment" | "audit";
+type SettingsEditCard = "profile" | "security" | "payment" | "owner";
+type SettingsPaymentMode = "owner" | "management";
+
+const settingsNavigationGroups = [
+  {
+    title: "Personal",
+    items: [
+      { id: "profile", label: "Profile", keywords: "name email phone identity", icon: UserRound },
+      { id: "account", label: "Account", keywords: "name password credentials", icon: Settings },
+    ],
+  },
+  {
+    title: "Workspace",
+    items: [
+      { id: "payment", label: "Payment", keywords: "rent bank account landlord", icon: CircleDollarSign },
+      { id: "audit", label: "Audit log", keywords: "activity history events", icon: Activity },
+    ],
+  },
+] as const;
+
+const settingsAuditCategories = [
+  "Property & Units",
+  "Team & Invitations",
+  "Documents",
+  "Billing & Rent",
+  "Inspections",
+  "Maintenance",
+  "Workspace",
+] as const;
+
+function settingsAuditCategory(log: ValueRecord): (typeof settingsAuditCategories)[number] {
+  const action = stringValue(log.action, "").toLowerCase();
+  const entity = stringValue(log.entityType, "").toLowerCase();
+  const value = `${action} ${entity}`;
+  if (/team|invitation|member/.test(value)) return "Team & Invitations";
+  if (/document|lease_agreement|snapshot/.test(value)) return "Documents";
+  if (/payment|rent|charge|subscription|invoice|expense|deposit|billing/.test(value)) {
+    return "Billing & Rent";
+  }
+  if (/inspection/.test(value)) return "Inspections";
+  if (/maintenance|repair|request/.test(value)) return "Maintenance";
+  if (/property|unit|owner/.test(value)) return "Property & Units";
+  return "Workspace";
+}
+
 type LeaseWizardValues = {
   startDate: string;
   endDate: string;
@@ -615,6 +667,11 @@ type SavedLandlordProfile = {
   landlordId: string;
   landlordIdPlace: string;
   landlordTel: string;
+  landlordApprovalEmail: string;
+  landlordPaymentMethod: string;
+  landlordBankName: string;
+  landlordBankAccount: string;
+  landlordBankAccountOwner: string;
 };
 
 const leaseWizardStageLabels = [
@@ -821,7 +878,11 @@ function apiRequest<T>(
     if (existing) return existing as Promise<T>;
   }
 
+  const startedAt = performance.now();
+  const endpoint = dashboardEndpointLabel(path);
+  reportDashboardPerformance("workspace-api-request-start", { method, endpoint });
   const request = (async () => {
+    let status: number | undefined;
     const fetchRequest = () =>
       fetch(`${apiBaseUrl}${path}`, {
         ...init,
@@ -831,28 +892,48 @@ function apiRequest<T>(
           ...init?.headers,
         },
       });
-    let response = await fetchRequest();
-    if (response.status === 401 && path !== "/auth/refresh") {
-      const refreshed = await refreshSession();
-      if (refreshed) {
-        response = await fetchRequest();
-      } else {
-        if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
-          window.location.assign("/login?sessionExpired=1");
+    try {
+      let response = await fetchRequest();
+      status = response.status;
+      if (response.status === 401 && path !== "/auth/refresh") {
+        const refreshed = await refreshSession();
+        if (refreshed) {
+          response = await fetchRequest();
+          status = response.status;
+        } else {
+          if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+            window.location.assign("/login?sessionExpired=1");
+          }
+          throw new Error("Your session has expired. Please sign in again.");
         }
-        throw new Error("Your session has expired. Please sign in again.");
       }
+      if (!response.ok) {
+        const body = (await response.json().catch(() => undefined)) as
+          | ApiError
+          | undefined;
+        const message = Array.isArray(body?.message)
+          ? body.message.join(". ")
+          : body?.message;
+        throw new Error(message || `Request failed (${response.status})`);
+      }
+      const body = (await response.json()) as T;
+      reportDashboardPerformance("workspace-api-request-finish", {
+        method,
+        endpoint,
+        status,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return body;
+    } catch (requestError) {
+      reportDashboardPerformance("workspace-api-request-finish", {
+        method,
+        endpoint,
+        status: status ?? 0,
+        failed: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      throw requestError;
     }
-    if (!response.ok) {
-      const body = (await response.json().catch(() => undefined)) as
-        | ApiError
-        | undefined;
-      const message = Array.isArray(body?.message)
-        ? body.message.join(". ")
-        : body?.message;
-      throw new Error(message || `Request failed (${response.status})`);
-    }
-    return (await response.json()) as T;
   })();
 
   if (method === "GET") {
@@ -916,6 +997,9 @@ export function LandlordSectionWorkspace({
   currency,
   role,
   userId,
+  profileImageUrl: initialProfileImageUrl,
+  profileImageError: profileImageLoadError,
+  onProfileImageUrlChange,
   onUpdated,
   propertyFilterId,
   unitFilterId,
@@ -932,6 +1016,9 @@ export function LandlordSectionWorkspace({
   currency: string;
   role: string;
   userId: string;
+  profileImageUrl: string | null;
+  profileImageError: string | null;
+  onProfileImageUrlChange: (url: string | null) => void;
   onUpdated: () => void;
   propertyFilterId?: string;
   unitFilterId?: string;
@@ -946,7 +1033,15 @@ export function LandlordSectionWorkspace({
   const [data, setData] = useState<ValueRecord>({});
   const [form, setForm] = useState<Record<string, string>>({});
   const [accountProfile, setAccountProfile] = useState<ValueRecord>({});
-  const [profileForm, setProfileForm] = useState({ name: "", email: "", phone: "" });
+  const [profileImageUrl, setProfileImageUrl] = useState<string | null>(null);
+  const [profileImageError, setProfileImageError] = useState<string | null>(null);
+  const [profileForm, setProfileForm] = useState({
+    name: "",
+    email: "",
+    phone: "",
+    idOrPassportNumber: "",
+    idPlaceOfIssue: "",
+  });
   const [passwordForm, setPasswordForm] = useState({
     currentPassword: "",
     newPassword: "",
@@ -954,7 +1049,21 @@ export function LandlordSectionWorkspace({
   });
   const [showSettingsPasswords, setShowSettingsPasswords] = useState(false);
   const [passwordValidationError, setPasswordValidationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setProfileImageUrl(initialProfileImageUrl);
+  }, [initialProfileImageUrl]);
   const [auditSearch, setAuditSearch] = useState("");
+  const [auditCategory, setAuditCategory] = useState("all");
+  const [auditPage, setAuditPage] = useState(1);
+  const [settingsView, setSettingsView] = useState<SettingsView>("profile");
+  const [settingsSearch, setSettingsSearch] = useState("");
+  const [editingSettingsCard, setEditingSettingsCard] =
+    useState<SettingsEditCard | null>(null);
+  const [settingsPaymentMode, setSettingsPaymentMode] =
+    useState<SettingsPaymentMode>(
+      organisationType === "PROPERTY_MANAGEMENT_COMPANY" ? "management" : "owner",
+    );
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [paymentReviewStep, setPaymentReviewStep] = useState<0 | 1>(0);
@@ -976,6 +1085,12 @@ export function LandlordSectionWorkspace({
   const [success, setSuccess] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadedDataKeys, setLoadedDataKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [failedDataKeys, setFailedDataKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [saving, setSaving] = useState(false);
   const [removingTeamMember, setRemovingTeamMember] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -1018,8 +1133,24 @@ export function LandlordSectionWorkspace({
   const savingRef = useRef(saving);
   savingRef.current = saving;
   const loadedDataKeyRef = useRef<string | null>(null);
+  const loggedProgressMilestonesRef = useRef(new Set<string>());
   const [textRequest, setTextRequest] = useState<TextRequest | null>(null);
   const textRequestResolver = useRef<((value: string | null) => void) | null>(null);
+  const reportProgressMilestone = useCallback((
+    event: string,
+    details: Record<string, string | number | boolean> = {},
+  ) => {
+    const milestoneKey = [
+      section,
+      propertyFilterId ?? "",
+      unitFilterId ?? "",
+      refreshKey,
+      event,
+    ].join(":");
+    if (loggedProgressMilestonesRef.current.has(milestoneKey)) return;
+    loggedProgressMilestonesRef.current.add(milestoneKey);
+    reportDashboardPerformance(event, { section, ...details });
+  }, [section, propertyFilterId, unitFilterId, refreshKey]);
 
   useEffect(() => {
     if (!propertyActionRouteReady.current) return;
@@ -1218,6 +1349,16 @@ export function LandlordSectionWorkspace({
 
   const load = useCallback(async (signal: AbortSignal) => {
     const dataKey = [base, section, propertyFilterId ?? "", unitFilterId ?? ""].join(":");
+    const progressivelyLoadProperties =
+      section === "Properties" &&
+      !propertyFilterId &&
+      !unitFilterId &&
+      !unitDetailsOnly &&
+      role !== "MAINTENANCE_STAFF";
+    if (loadedDataKeyRef.current !== dataKey) {
+      setLoadedDataKeys(new Set());
+      setFailedDataKeys(new Set());
+    }
     setLoading(loadedDataKeyRef.current !== dataKey);
     setError(null);
     setLoadError(null);
@@ -1273,25 +1414,48 @@ export function LandlordSectionWorkspace({
         Settings: [["settings", "settings"]],
       };
       const entries = endpoints[section];
+      reportDashboardPerformance("workspace-load-start", {
+        section,
+        requestCount: entries.length,
+      });
       const [fetchedResults, accountResponse] = await Promise.all([
         Promise.all(
           entries.map(async ([path, key, collection]) => {
-            const value = await apiRequest<ValueRecord>(
-              `${base}${path ? `/${path}` : ""}`,
-            );
-            if (section === "Properties" && path === "properties" && !signal.aborted) {
-              setData((current) => ({
-                ...current,
-                properties: rowsFor(value, "properties"),
-              }));
+            try {
+              const value = await apiRequest<ValueRecord>(
+                `${base}${path ? `/${path}` : ""}`,
+              );
+              const fetched: Array<readonly [string, unknown]> = [
+                [key, collection ? rowsFor(value, collection) : value],
+              ];
+              if (path === "inspections") {
+                fetched.push(["inspectionNotifications", rowsFor(value, "notifications")]);
+              }
+              if (progressivelyLoadProperties && !signal.aborted) {
+                setData((current) => ({
+                  ...current,
+                  ...Object.fromEntries(fetched),
+                }));
+                setLoadedDataKeys((current) => new Set([...current, key]));
+                setFailedDataKeys((current) => {
+                  const next = new Set(current);
+                  next.delete(key);
+                  return next;
+                });
+                if (key === "properties") {
+                  setLoading(false);
+                  reportDashboardPerformance("property-names-data-available", {
+                    propertyCount: rowsFor(value, "properties").length,
+                  });
+                }
+              }
+              return fetched;
+            } catch (requestError) {
+              if (progressivelyLoadProperties && !signal.aborted) {
+                setFailedDataKeys((current) => new Set([...current, key]));
+              }
+              throw requestError;
             }
-            const fetched: Array<readonly [string, unknown]> = [
-              [key, collection ? rowsFor(value, collection) : value],
-            ];
-            if (path === "inspections") {
-              fetched.push(["inspectionNotifications", rowsFor(value, "notifications")]);
-            }
-            return fetched;
           }),
         ),
         section === "Settings"
@@ -1307,7 +1471,16 @@ export function LandlordSectionWorkspace({
         unitFilterId,
       );
       setData(next);
+      if (progressivelyLoadProperties) {
+        setLoadedDataKeys((current) =>
+          new Set([...current, ...results.map(([key]) => key)]),
+        );
+      }
       loadedDataKeyRef.current = dataKey;
+      reportDashboardPerformance("workspace-data-committed", {
+        section,
+        endpointCount: results.length,
+      });
       if (section === "Settings") {
         const organisation = record(next.settings).organisation;
         const settings = record(organisation);
@@ -1317,6 +1490,14 @@ export function LandlordSectionWorkspace({
           name: stringValue(account.name, ""),
           email: stringValue(account.email, ""),
           phone: stringValue(account.phone, ""),
+          idOrPassportNumber: stringValue(
+            account.idOrPassportNumber,
+            organisationType === "LANDLORD" ? stringValue(settings.landlordId, "") : "",
+          ),
+          idPlaceOfIssue: stringValue(
+            account.idPlaceOfIssue,
+            organisationType === "LANDLORD" ? stringValue(settings.landlordIdPlace, "") : "",
+          ),
         });
         setForm({
           name: stringValue(settings.name, ""),
@@ -1326,10 +1507,16 @@ export function LandlordSectionWorkspace({
           landlordId: stringValue(settings.landlordId, ""),
           landlordIdPlace: stringValue(settings.landlordIdPlace, ""),
           landlordTel: stringValue(settings.landlordTel, ""),
+          landlordApprovalEmail: stringValue(settings.landlordApprovalEmail, ""),
+          landlordPaymentMethod: stringValue(settings.landlordPaymentMethod, ""),
+          landlordBankName: stringValue(settings.landlordBankName, ""),
+          landlordBankAccount: stringValue(settings.landlordBankAccount, ""),
+          landlordBankAccountOwner: stringValue(settings.landlordBankAccountOwner, ""),
         });
       }
     } catch (requestError) {
       if (signal.aborted) return;
+      reportDashboardPerformance("workspace-load-failed", { section });
       setLoadError(
         requestError instanceof TypeError
           ? "Couldn't reach the PropEase API. Make sure it is running and try again."
@@ -1340,7 +1527,7 @@ export function LandlordSectionWorkspace({
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [base, section, refreshKey, role, propertyFilterId, unitFilterId]);
+  }, [base, section, refreshKey, role, organisationType, propertyFilterId, unitFilterId, unitDetailsOnly]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1404,6 +1591,144 @@ export function LandlordSectionWorkspace({
   }, [formOpen]);
 
   const properties = rowsFor(data, "properties");
+  const hasLoadedData = (key: string) => loadedDataKeys.has(key);
+  const progressivelyRenderedProperties =
+    section === "Properties" &&
+    !propertyFilterId &&
+    !unitFilterId &&
+    !unitDetailsOnly &&
+    role !== "MAINTENANCE_STAFF" &&
+    propertyView === "properties";
+  const propertyUnitsReady = hasLoadedData("units");
+  const tenantRecordsReady =
+    hasLoadedData("tenancies") && hasLoadedData("tenants");
+  const propertyFinanceReady =
+    propertyUnitsReady &&
+    hasLoadedData("tenancies") &&
+    hasLoadedData("leases") &&
+    hasLoadedData("charges");
+  const occupancySummaryReady =
+    hasLoadedData("units") && hasLoadedData("tenancies");
+  const rentSummaryReady =
+    propertyUnitsReady &&
+    hasLoadedData("tenancies") &&
+    hasLoadedData("leases") &&
+    hasLoadedData("charges");
+  const operationsSummaryReady =
+    propertyUnitsReady &&
+    hasLoadedData("tenancies") &&
+    hasLoadedData("requests") &&
+    hasLoadedData("leases");
+  const propertyAlertsReady = [
+    "units",
+    "tenancies",
+    "leases",
+    "charges",
+    "deposits",
+    "paymentReports",
+    "requests",
+    "inspections",
+  ].every(hasLoadedData);
+  const propertyFiltersReady = [
+    "units",
+    "tenancies",
+    "leases",
+    "charges",
+    "deposits",
+    "paymentReports",
+    "requests",
+    "inspections",
+  ].every(hasLoadedData);
+  const propertyLedgerReady = [
+    "properties",
+    "units",
+    "tenancies",
+    "tenants",
+    "leases",
+    "charges",
+    "payments",
+    "deposits",
+    "inspections",
+    "requests",
+    "paymentReports",
+    "expenses",
+    "utilityBills",
+  ].every(hasLoadedData);
+  const showWorkspaceSkeleton =
+    (loading && !progressivelyRenderedProperties) ||
+    (section === "Properties" &&
+      propertyView === "owners" &&
+      (!hasLoadedData("propertyOwners") || !propertyFiltersReady)) ||
+    (section === "Properties" &&
+      propertyView === "client-properties" &&
+      !propertyFiltersReady);
+  const progressPlaceholder = (
+    ready: boolean,
+    label: string,
+    requiredKeys: string[],
+  ) => {
+    if (ready) return null;
+    const failed = requiredKeys.some((key) => failedDataKeys.has(key));
+    return (
+      <span
+        className={`property-ledger-progress-placeholder${failed ? " is-error" : ""}`}
+        role={failed ? "status" : undefined}
+        aria-label={failed ? `${label} unavailable` : `Loading ${label}`}
+      >
+        {failed ? "Unavailable" : ""}
+      </span>
+    );
+  };
+
+  useEffect(() => {
+    if (section !== "Properties" || !progressivelyRenderedProperties) return;
+    if (loading && !hasLoadedData("properties")) {
+      reportProgressMilestone("property-list-loading-state-visible");
+    }
+    if (hasLoadedData("properties")) {
+      reportProgressMilestone("property-information-rendered", {
+        propertyCount: properties.length,
+      });
+    }
+    if (occupancySummaryReady) {
+      reportProgressMilestone("occupancy-data-rendered");
+    }
+    if (tenantRecordsReady) {
+      reportProgressMilestone("tenant-information-rendered");
+    }
+    if (rentSummaryReady) {
+      reportProgressMilestone("rent-statistics-rendered");
+    }
+    if (operationsSummaryReady) {
+      reportProgressMilestone("operations-statistics-rendered");
+    }
+    if (propertyAlertsReady) {
+      reportProgressMilestone("property-alerts-rendered");
+    }
+    if (propertyLedgerReady) {
+      reportProgressMilestone("property-ledger-fully-rendered");
+    }
+    if (hasLoadedData("properties")) {
+      reportProgressMilestone("property-list-placeholder-removed");
+    }
+    if (failedDataKeys.has("properties") && !loading) {
+      reportProgressMilestone("property-list-error-rendered");
+    }
+  }, [
+    section,
+    progressivelyRenderedProperties,
+    loading,
+    loadedDataKeys,
+    failedDataKeys,
+    properties.length,
+    occupancySummaryReady,
+    tenantRecordsReady,
+    rentSummaryReady,
+    operationsSummaryReady,
+    propertyAlertsReady,
+    propertyLedgerReady,
+    reportProgressMilestone,
+  ]);
   const units = rowsFor(data, "units");
   const availableUnitCount = units.filter((unit) => unit.status === "AVAILABLE").length;
   const tenants = rowsFor(data, "tenants");
@@ -2442,12 +2767,45 @@ export function LandlordSectionWorkspace({
     if (
       section === "Rent & Deposits" &&
       rentMode === "payments" &&
+      name === "tenantId"
+    ) {
+      const openCharge = charges
+        .filter((charge) =>
+          nested(charge, "tenancy", "tenant", "id") === value &&
+          charge.status !== "VOID" &&
+          amountMinorUnits(charge.balance) > BigInt(0),
+        )
+        .sort((left, right) =>
+          stringValue(left.dueDate, "").localeCompare(stringValue(right.dueDate, "")),
+        )[0];
+      const chargeId = stringValue(openCharge?.id, "");
+      const amount = openCharge
+        ? minorUnitsInput(amountMinorUnits(openCharge.balance), currency)
+        : "";
+      setForm((current) => ({
+        ...current,
+        tenantId: value,
+        rentChargeId: chargeId,
+        amount,
+        allocationAmount: amount,
+      }));
+      return;
+    }
+    if (
+      section === "Rent & Deposits" &&
+      rentMode === "payments" &&
       (name === "amount" || name === "rentChargeId")
     ) {
       const chargeId = name === "rentChargeId" ? value : form.rentChargeId;
-      const amountValue = name === "amount" ? value : form.amount;
+      const selectedCharge = charges.find(
+        (charge) => stringValue(charge.id, "") === chargeId,
+      );
+      const amountValue = name === "amount"
+        ? value
+        : selectedCharge
+          ? minorUnitsInput(amountMinorUnits(selectedCharge.balance), currency)
+          : "";
       const paymentAmount = tryAmountMinorUnits(amountValue ?? "");
-      const selectedCharge = charges.find((charge) => stringValue(charge.id, "") === chargeId);
       const chargeBalance = selectedCharge ? amountMinorUnits(selectedCharge.balance) : BigInt(0);
       const allocation = paymentAmount === null
         ? ""
@@ -2455,6 +2813,7 @@ export function LandlordSectionWorkspace({
       setForm((current) => ({
         ...current,
         [name]: value,
+        ...(name === "rentChargeId" ? { amount: amountValue } : {}),
         allocationAmount: allocation,
       }));
       return;
@@ -2525,7 +2884,14 @@ export function LandlordSectionWorkspace({
             amountMinorUnits(charge.balance) > BigInt(0),
           )
           .sort((left, right) => stringValue(left.dueDate, "").localeCompare(stringValue(right.dueDate, "")))[0];
-        if (openCharge) defaults.rentChargeId = stringValue(openCharge.id, "");
+        if (openCharge) {
+          defaults.rentChargeId = stringValue(openCharge.id, "");
+          defaults.amount = minorUnitsInput(
+            amountMinorUnits(openCharge.balance),
+            currency,
+          );
+          defaults.allocationAmount = defaults.amount;
+        }
       }
     }
     setForm({ ...defaults, ...initialValues });
@@ -3528,8 +3894,21 @@ export function LandlordSectionWorkspace({
       actor.email,
       log.createdAt,
     ].map((value) => stringValue(value, "")).join(" ").toLowerCase();
-    return searchable.includes(auditSearch.trim().toLowerCase());
+    const matchesSearch = searchable.includes(auditSearch.trim().toLowerCase());
+    const matchesCategory =
+      auditCategory === "all" || settingsAuditCategory(log) === auditCategory;
+    return matchesSearch && matchesCategory;
   });
+  const settingsAuditPageSize = 10;
+  const settingsAuditTotalPages = Math.max(
+    1,
+    Math.ceil(filteredSettingsAuditLogs.length / settingsAuditPageSize),
+  );
+  const currentSettingsAuditPage = Math.min(auditPage, settingsAuditTotalPages);
+  const visibleSettingsAuditLogs = filteredSettingsAuditLogs.slice(
+    (currentSettingsAuditPage - 1) * settingsAuditPageSize,
+    currentSettingsAuditPage * settingsAuditPageSize,
+  );
   const passwordValidationMessage = passwordValidationError ??
     (passwordForm.newPassword && passwordForm.newPassword.length < 8
       ? "New password must contain at least 8 characters."
@@ -3537,7 +3916,7 @@ export function LandlordSectionWorkspace({
           passwordForm.newPassword !== passwordForm.confirmPassword
         ? "New password and confirmation do not match."
         : null);
-  async function saveAccountProfile(event: FormEvent<HTMLFormElement>) {
+  async function saveAccountProfile(event: FormEvent<HTMLFormElement>): Promise<boolean> {
     event.preventDefault();
     setSaving(true);
     setError(null);
@@ -3548,9 +3927,11 @@ export function LandlordSectionWorkspace({
         body: JSON.stringify(profileForm),
       });
       setAccountProfile((current) => ({ ...current, ...profileForm }));
+      setEditingSettingsCard(null);
       setSuccess(result.message ?? "Profile saved");
       setRefreshKey((key) => key + 1);
       onUpdated();
+      return true;
     } catch (requestError) {
       setError(
         requestError instanceof TypeError
@@ -3559,19 +3940,116 @@ export function LandlordSectionWorkspace({
             ? requestError.message
             : "Your profile could not be saved.",
       );
+      return false;
     } finally {
       setSaving(false);
     }
   }
-  async function savePassword(event: FormEvent<HTMLFormElement>) {
+
+  async function saveAccountName(event: FormEvent<HTMLFormElement>): Promise<boolean> {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const profile = {
+        name: profileForm.name.trim(),
+        email: stringValue(accountProfile.email, ""),
+        ...(typeof accountProfile.phone === "string"
+          ? { phone: accountProfile.phone }
+          : {}),
+        ...(typeof accountProfile.idOrPassportNumber === "string"
+          ? { idOrPassportNumber: accountProfile.idOrPassportNumber }
+          : {}),
+        ...(typeof accountProfile.idPlaceOfIssue === "string"
+          ? { idPlaceOfIssue: accountProfile.idPlaceOfIssue }
+          : {}),
+      };
+      const result = await apiRequest<{ message?: string }>("/auth/profile", {
+        method: "PATCH",
+        body: JSON.stringify(profile),
+      });
+      setAccountProfile((current) => ({ ...current, name: profile.name }));
+      setSuccess(result.message ?? "Account name saved");
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+      return true;
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your account name could not be saved.",
+      );
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function uploadProfileImage(file: File): Promise<boolean> {
+    if (
+      !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+      file.size < 1 ||
+      file.size > 5 * 1024 * 1024
+    ) {
+      setError("Choose a JPEG, PNG, or WebP image no larger than 5 MB.");
+      return false;
+    }
+
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const { uploadUrl } = await apiRequest<{ uploadUrl: string }>(
+        "/auth/profile/avatar/upload-url",
+        {
+          method: "POST",
+          body: JSON.stringify({ mimeType: file.type, sizeBytes: file.size }),
+        },
+      );
+      const uploadResponse = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": file.type },
+        body: file,
+      });
+      if (!uploadResponse.ok) {
+        throw new Error("The profile picture upload did not complete.");
+      }
+
+      await apiRequest("/auth/profile/avatar/complete", { method: "POST" });
+      const { downloadUrl } = await apiRequest<{ downloadUrl: string | null }>(
+        "/auth/profile/avatar/download-url",
+      );
+      setProfileImageUrl(downloadUrl);
+      onProfileImageUrlChange(downloadUrl);
+      setProfileImageError(null);
+      setSuccess("Profile picture updated");
+      onUpdated();
+      return true;
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Your profile picture could not be saved.",
+      );
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function savePassword(event: FormEvent<HTMLFormElement>): Promise<boolean> {
     event.preventDefault();
     if (passwordForm.newPassword.length < 8) {
       setPasswordValidationError("New password must contain at least 8 characters.");
-      return;
+      return false;
     }
     if (passwordForm.newPassword !== passwordForm.confirmPassword) {
       setPasswordValidationError("New password and confirmation do not match.");
-      return;
+      return false;
     }
     setPasswordValidationError(null);
     setSaving(true);
@@ -3586,9 +4064,11 @@ export function LandlordSectionWorkspace({
         }),
       });
       setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
+      setEditingSettingsCard(null);
       setSuccess(result.message ?? "Password updated successfully");
       setRefreshKey((key) => key + 1);
       onUpdated();
+      return true;
     } catch (requestError) {
       setError(
         requestError instanceof TypeError
@@ -3597,68 +4077,150 @@ export function LandlordSectionWorkspace({
             ? requestError.message
             : "Your password could not be updated.",
       );
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+  async function saveWorkspaceSettings(
+    payload: Record<string, string>,
+    successMessage: string,
+  ): Promise<boolean> {
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiRequest(`${base}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setEditingSettingsCard(null);
+      setSuccess(successMessage);
+      setRefreshKey((key) => key + 1);
+      onUpdated();
+      return true;
+    } catch (requestError) {
+      setError(
+        requestError instanceof TypeError
+          ? "Couldn't reach the PropEase API. Check the API connection and try again."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Settings could not be saved.",
+      );
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function savePaymentSettings(event: FormEvent<HTMLFormElement>): Promise<boolean> {
+    event.preventDefault();
+    return saveWorkspaceSettings(
+      {
+        landlordPaymentMethod: form.landlordPaymentMethod ?? "",
+        landlordBankName: form.landlordBankName ?? "",
+        landlordBankAccount: form.landlordBankAccount ?? "",
+        landlordBankAccountOwner: form.landlordBankAccountOwner ?? "",
+      },
+      "Payment settings saved",
+    );
+  }
+  async function saveDefaultOwnerDetails(event: FormEvent<HTMLFormElement>): Promise<boolean> {
+    event.preventDefault();
+    return saveWorkspaceSettings(
+      {
+        landlordLegalName: form.landlordLegalName ?? "",
+        landlordId: form.landlordId ?? "",
+        landlordIdPlace: form.landlordIdPlace ?? "",
+        landlordTel: form.landlordTel ?? "",
+        landlordApprovalEmail: form.landlordApprovalEmail ?? "",
+      },
+      "Default property owner details saved",
+    );
   }
   async function saveOrganisationSettings(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaving(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      await apiRequest(`${base}/settings`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          name: form.name,
-          country: form.country,
-          currency: form.currency,
-        }),
-      });
-      setSuccess("Organisation settings saved");
-      setRefreshKey((key) => key + 1);
-      onUpdated();
-    } catch (requestError) {
-      setError(
-        requestError instanceof TypeError
-          ? "Couldn't reach the PropEase API. Check the API connection and try again."
-          : requestError instanceof Error
-            ? requestError.message
-            : "Organisation settings could not be saved.",
-      );
-    } finally {
-      setSaving(false);
-    }
+    return saveWorkspaceSettings(
+      {
+        name: form.name ?? "",
+        country: form.country ?? "",
+        currency: form.currency ?? "",
+      },
+      "Organisation settings saved",
+    );
   }
   async function saveLandlordProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaving(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      await apiRequest(`${base}/settings`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          landlordLegalName: form.landlordLegalName,
-          landlordId: form.landlordId,
-          landlordIdPlace: form.landlordIdPlace,
-          landlordTel: form.landlordTel,
-        }),
+    return saveWorkspaceSettings(
+      {
+        landlordLegalName: form.landlordLegalName ?? "",
+        landlordId: form.landlordId ?? "",
+        landlordIdPlace: form.landlordIdPlace ?? "",
+        landlordTel: form.landlordTel ?? "",
+        landlordApprovalEmail: form.landlordApprovalEmail ?? "",
+        landlordPaymentMethod: form.landlordPaymentMethod ?? "",
+        landlordBankName: form.landlordBankName ?? "",
+        landlordBankAccount: form.landlordBankAccount ?? "",
+        landlordBankAccountOwner: form.landlordBankAccountOwner ?? "",
+      },
+      "Landlord profile saved",
+    );
+  }
+  function cancelSettingsEdit(card: SettingsEditCard) {
+    const settings = record(record(data.settings).organisation);
+    if (card === "profile") {
+      setProfileForm({
+        name: stringValue(accountProfile.name, ""),
+        email: stringValue(accountProfile.email, ""),
+        phone: stringValue(accountProfile.phone, ""),
+        idOrPassportNumber: stringValue(
+          accountProfile.idOrPassportNumber,
+          organisationType === "LANDLORD" ? stringValue(settings.landlordId, "") : "",
+        ),
+        idPlaceOfIssue: stringValue(
+          accountProfile.idPlaceOfIssue,
+          organisationType === "LANDLORD" ? stringValue(settings.landlordIdPlace, "") : "",
+        ),
       });
-      setSuccess("Landlord profile saved");
-      setRefreshKey((key) => key + 1);
-      onUpdated();
-    } catch (requestError) {
-      setError(
-        requestError instanceof TypeError
-          ? "Couldn't reach the PropEase API. Check the API connection and try again."
-          : requestError instanceof Error
-            ? requestError.message
-            : "The landlord profile could not be saved.",
-      );
-    } finally {
-      setSaving(false);
+    } else if (card === "security") {
+      setPasswordForm({
+        currentPassword: "",
+        newPassword: "",
+        confirmPassword: "",
+      });
+      setPasswordValidationError(null);
+    } else if (card === "payment") {
+      setForm((current) => ({
+        ...current,
+        landlordPaymentMethod: stringValue(settings.landlordPaymentMethod, ""),
+        landlordBankName: stringValue(settings.landlordBankName, ""),
+        landlordBankAccount: stringValue(settings.landlordBankAccount, ""),
+        landlordBankAccountOwner: stringValue(
+          settings.landlordBankAccountOwner,
+          "",
+        ),
+      }));
+    } else {
+      setForm((current) => ({
+        ...current,
+        landlordLegalName: stringValue(settings.landlordLegalName, ""),
+        landlordId: stringValue(settings.landlordId, ""),
+        landlordIdPlace: stringValue(settings.landlordIdPlace, ""),
+        landlordTel: stringValue(settings.landlordTel, ""),
+        landlordApprovalEmail: stringValue(settings.landlordApprovalEmail, ""),
+      }));
     }
+    setEditingSettingsCard(null);
+  }
+  function autofillOwnerDetailsFromUserProfile() {
+    setForm((current) => ({
+      ...current,
+      landlordLegalName: profileForm.name || current.landlordLegalName || "",
+      landlordId: profileForm.idOrPassportNumber || current.landlordId || "",
+      landlordIdPlace: profileForm.idPlaceOfIssue || current.landlordIdPlace || "",
+      landlordTel: profileForm.phone || current.landlordTel || "",
+      landlordApprovalEmail: profileForm.email || current.landlordApprovalEmail || "",
+    }));
+    setEditingSettingsCard("owner");
   }
   const canCreateCurrentRecord =
     canManageCurrentRecords &&
@@ -3938,31 +4500,113 @@ export function LandlordSectionWorkspace({
     );
   }
 
+  const normalizedSettingsSearch = settingsSearch.trim().toLowerCase();
+  const filteredSettingsNavigationGroups = settingsNavigationGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) =>
+        `${item.label} ${item.keywords}`
+          .toLowerCase()
+          .includes(normalizedSettingsSearch),
+      ),
+    }))
+    .filter((group) => group.items.length > 0);
+
+  function exportSettingsAuditCsv() {
+    const escapeCsv = (value: string) => `"${value.replaceAll('"', '""')}"`;
+    const csvRows = [
+      ["Activity", "Category", "Resource ID", "Actor", "Email", "Date"],
+      ...filteredSettingsAuditLogs.map((log) => {
+        const actor = record(log.user);
+        return [
+          auditActionLabel(log.action),
+          settingsAuditCategory(log),
+          stringValue(log.entityId, ""),
+          stringValue(actor.name, stringValue(actor.email, "System")),
+          stringValue(actor.email, ""),
+          stringValue(log.createdAt, ""),
+        ];
+      }),
+    ];
+    const blob = new Blob(
+      [csvRows.map((row) => row.map(escapeCsv).join(",")).join("\r\n")],
+      { type: "text/csv;charset=utf-8" },
+    );
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `propease-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  if (isSettingsSection(section)) {
+    return (
+      <div className="landlord-section is-settings-section">
+        <SettingsPage
+          role={role}
+          organisationType={organisationType}
+          loading={loading}
+          saving={saving}
+          accountProfile={accountProfile}
+          profileImageUrl={profileImageUrl}
+          profileImageError={profileImageError ?? profileImageLoadError}
+          profileForm={profileForm}
+          onProfileFieldChange={(field, value) =>
+            setProfileForm((current) => ({ ...current, [field]: value }))
+          }
+          passwordForm={passwordForm}
+          onPasswordFieldChange={(field, value) => {
+            setPasswordValidationError(null);
+            setPasswordForm((current) => ({ ...current, [field]: value }));
+          }}
+          showPasswords={showSettingsPasswords}
+          onToggleShowPasswords={() =>
+            setShowSettingsPasswords((visible) => !visible)
+          }
+          passwordValidationMessage={passwordValidationMessage}
+          workspaceForm={form}
+          savedWorkspace={record(record(data.settings).organisation)}
+          onWorkspaceFieldChange={updateField}
+          auditLogs={rowsFor(record(data.settings), "auditLogs")}
+          onSaveProfile={saveAccountProfile}
+          onSaveAccountName={saveAccountName}
+          onUploadProfileImage={uploadProfileImage}
+          onSavePassword={savePassword}
+          onSavePayment={savePaymentSettings}
+          onSaveOwnerDetails={saveDefaultOwnerDetails}
+        />
+        {loadError && <div className="landlord-alert is-error" role="alert">{loadError}</div>}
+        {(error || success) && (
+          <div
+            className={`landlord-alert landlord-feedback-toast${!error ? " is-settings-toast" : ""} ${error ? "is-error" : "is-success"}`}
+            role={error ? "alert" : "status"}
+          >
+            {success && <Check size={16} aria-hidden="true" />}
+            <span>{error ?? success}</span>
+            <button
+              type="button"
+              className="landlord-feedback-dismiss"
+              aria-label="Dismiss notification"
+              onClick={() => {
+                setError(null);
+                setSuccess(null);
+              }}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`landlord-section${section === "Properties" ? " is-properties-section" : ""}${propertyAction?.type === "manage-property" || propertyAction?.type === "manage" ? " is-property-action-page" : ""}`}
     >
-      {section === "Settings" && (
-        <header className="settings-page-header">
-          <div className="settings-page-header-copy">
-            <span className="settings-workspace-badge">
-              <i aria-hidden="true" />
-              PropEase
-            </span>
-            <h1>Settings</h1>
-            <p>Manage your profile, password, and workspace preferences</p>
-          </div>
-          <button
-            className="settings-refresh-button"
-            type="button"
-            onClick={() => setRefreshKey((key) => key + 1)}
-            disabled={loading}
-          >
-            <RefreshCw size={15} aria-hidden="true" />
-            Refresh
-          </button>
-        </header>
-      )}
       {section !== "Settings" && (section !== "Properties" || propertyView !== "properties") && (
       <div className="dashboard-heading-row">
         <div>
@@ -4133,7 +4777,7 @@ export function LandlordSectionWorkspace({
         </div>
       )}
 
-      {loading ? (
+      {showWorkspaceSkeleton ? (
         <WorkspaceContentSkeleton section={section} unitDetailsOnly={unitDetailsOnly} />
       ) : section === "Properties" ? (
         role === "MAINTENANCE_STAFF" ? (
@@ -4202,6 +4846,7 @@ export function LandlordSectionWorkspace({
                     <span>Rent month</span>
                     <span className="rent-payment-select-wrap property-rent-month-select">
                       <select
+                        disabled={!hasLoadedData("charges") || !hasLoadedData("payments")}
                         value={selectedRentPeriod}
                         onChange={(event) => {
                           setRentPeriod(event.target.value);
@@ -4251,10 +4896,21 @@ export function LandlordSectionWorkspace({
                     <span>Portfolio Occupancy</span>
                     <span className="property-portfolio-kpi-icon"><Home size={17} aria-hidden="true" /></span>
                   </div>
-                  <strong className="tabular-nums">{occupancyRate}%</strong>
-                  <p>{portfolioTotals.occupied} of {portfolioTotals.units} units</p>
+                  {occupancySummaryReady ? (
+                    <>
+                      <strong className="tabular-nums">{occupancyRate}%</strong>
+                      <p>{portfolioTotals.occupied} of {portfolioTotals.units} units</p>
+                    </>
+                  ) : (
+                    <>
+                      {progressPlaceholder(false, "portfolio occupancy", ["units", "tenancies"])}
+                      <p>{progressPlaceholder(false, "unit occupancy", ["units", "tenancies"])}</p>
+                    </>
+                  )}
                   <div className="property-portfolio-progress" aria-label={`${occupancyRate}% occupancy`}>
-                    <span style={{ width: `${occupancyRate}%` }} />
+                    {occupancySummaryReady
+                      ? <span style={{ width: `${occupancyRate}%` }} />
+                      : progressPlaceholder(false, "occupancy progress", ["units", "tenancies"])}
                   </div>
                 </article>
                 <article className="property-portfolio-kpi">
@@ -4262,17 +4918,28 @@ export function LandlordSectionWorkspace({
                     <span>Rent Collected</span>
                     <span className="property-portfolio-kpi-icon is-positive"><Banknote size={17} aria-hidden="true" /></span>
                   </div>
-                  <strong className="tabular-nums">{formatAmount(portfolioTotals.collected, currency)}</strong>
-                  {portfolioTotals.expected > BigInt(0) ? (
-                    <p>
-                      Paid toward {rentPeriodLabel(selectedRentPeriod)} rent · of {formatAmount(portfolioTotals.expected, currency)} expected
-                      <b>{collectionRate}%</b>
-                    </p>
+                  {rentSummaryReady ? (
+                    <>
+                      <strong className="tabular-nums">{formatAmount(portfolioTotals.collected, currency)}</strong>
+                      {portfolioTotals.expected > BigInt(0) ? (
+                        <p>
+                          Paid toward {rentPeriodLabel(selectedRentPeriod)} rent · of {formatAmount(portfolioTotals.expected, currency)} expected
+                          <b>{collectionRate}%</b>
+                        </p>
+                      ) : (
+                        <p>No rent expected for {rentPeriodLabel(selectedRentPeriod)}</p>
+                      )}
+                    </>
                   ) : (
-                    <p>No rent expected for {rentPeriodLabel(selectedRentPeriod)}</p>
+                    <>
+                      {progressPlaceholder(false, "rent collected", ["units", "tenancies", "leases", "charges"])}
+                      <p>{progressPlaceholder(false, "rent collection summary", ["units", "tenancies", "leases", "charges"])}</p>
+                    </>
                   )}
                   <div className="property-portfolio-progress is-positive" aria-label={`${collectionRate}% of ${rentPeriodLabel(selectedRentPeriod)} rent collected`}>
-                    <span style={{ width: `${collectionRate}%` }} />
+                    {rentSummaryReady
+                      ? <span style={{ width: `${collectionRate}%` }} />
+                      : progressPlaceholder(false, "rent collection progress", ["units", "tenancies", "leases", "charges"])}
                   </div>
                 </article>
                 <article className="property-portfolio-kpi">
@@ -4280,23 +4947,32 @@ export function LandlordSectionWorkspace({
                     <span>Rent Outstanding</span>
                     <span className="property-portfolio-kpi-icon is-warning"><CalendarDays size={17} aria-hidden="true" /></span>
                   </div>
-                  <strong className={`tabular-nums${portfolioTotals.arrears > BigInt(0) ? " is-arrears" : ""}`}>{formatAmount(portfolioTotals.arrears, currency)}</strong>
-                  <p>
-                    {portfolioTotals.arrears > BigInt(0)
-                      ? `${formatAmount(portfolioTotals.outstanding, currency)} for ${rentPeriodLabel(selectedRentPeriod)}${portfolioTotals.arrears > portfolioTotals.outstanding ? ` · ${formatAmount(portfolioTotals.arrears - portfolioTotals.outstanding, currency)} from earlier months` : ""}`
-                      : "All rent is paid up"}
-                    {portfolioTotals.arrears > BigInt(0) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPropertyQuickFilter("outstanding");
-                          setPropertyPage(1);
-                        }}
-                      >
-                        Filter
-                      </button>
-                    )}
-                  </p>
+                  {rentSummaryReady ? (
+                    <>
+                      <strong className={`tabular-nums${portfolioTotals.arrears > BigInt(0) ? " is-arrears" : ""}`}>{formatAmount(portfolioTotals.arrears, currency)}</strong>
+                      <p>
+                        {portfolioTotals.arrears > BigInt(0)
+                          ? `${formatAmount(portfolioTotals.outstanding, currency)} for ${rentPeriodLabel(selectedRentPeriod)}${portfolioTotals.arrears > portfolioTotals.outstanding ? ` · ${formatAmount(portfolioTotals.arrears - portfolioTotals.outstanding, currency)} from earlier months` : ""}`
+                          : "All rent is paid up"}
+                        {portfolioTotals.arrears > BigInt(0) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPropertyQuickFilter("outstanding");
+                              setPropertyPage(1);
+                            }}
+                          >
+                            Filter
+                          </button>
+                        )}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      {progressPlaceholder(false, "rent outstanding", ["units", "tenancies", "leases", "charges"])}
+                      <p>{progressPlaceholder(false, "rent balance summary", ["units", "tenancies", "leases", "charges"])}</p>
+                    </>
+                  )}
                 </article>
                 <article className="property-portfolio-kpi property-portfolio-alerts-card">
                   <div className="property-portfolio-kpi-heading">
@@ -4304,8 +4980,20 @@ export function LandlordSectionWorkspace({
                     <span className="property-portfolio-kpi-icon is-warning"><Wrench size={17} aria-hidden="true" /></span>
                   </div>
                   <div className="property-portfolio-alert-metrics">
-                    <span><strong>{portfolioTotals.maintenance}</strong><small>tickets</small></span>
-                    <span><strong>{portfolioTotals.expiring}</strong><small>{portfolioTotals.expiring === 1 ? "lease expiring" : "leases expiring"}</small></span>
+                    <span>
+                      {operationsSummaryReady
+                        ? <strong>{portfolioTotals.maintenance}</strong>
+                        : progressPlaceholder(false, "maintenance count", ["units", "tenancies", "requests"])}
+                      <small>tickets</small>
+                    </span>
+                    <span>
+                      {operationsSummaryReady
+                        ? <strong>{portfolioTotals.expiring}</strong>
+                        : progressPlaceholder(false, "expiring lease count", ["units", "tenancies", "leases"])}
+                      {operationsSummaryReady && (
+                        <small>{portfolioTotals.expiring === 1 ? "lease expiring" : "leases expiring"}</small>
+                      )}
+                    </span>
                   </div>
                   <p>
                     Needs attention this month
@@ -4335,6 +5023,7 @@ export function LandlordSectionWorkspace({
                       key={filter}
                       className={propertyQuickFilter === filter ? "is-active" : ""}
                       aria-pressed={propertyQuickFilter === filter}
+                      disabled={filter !== "all" && !propertyFiltersReady}
                       onClick={() => {
                         setPropertyQuickFilter(filter);
                         setPropertyPage(1);
@@ -4417,6 +5106,7 @@ export function LandlordSectionWorkspace({
                 <label className="properties-filter">
                   <span>Occupancy</span>
                   <select
+                    disabled={!occupancySummaryReady}
                     value={occupancyFilter}
                     onChange={(event) => {
                       setOccupancyFilter(event.target.value);
@@ -4432,6 +5122,7 @@ export function LandlordSectionWorkspace({
                   <span>Expense period</span>
                   <input
                     type="month"
+                    disabled={!hasLoadedData("expenses")}
                     value={expensePeriod}
                     onChange={(event) => {
                       setExpensePeriod(event.target.value);
@@ -4540,7 +5231,7 @@ export function LandlordSectionWorkspace({
                           >
                             <td className="properties-property-cell" data-label="Property / Unit">
                               <div className="property-ledger-property-cell">
-                                {isMultiUnit && (
+                                {propertyUnitsReady && isMultiUnit && (
                                   <button
                                     type="button"
                                     className="property-ledger-expand-button"
@@ -4571,19 +5262,27 @@ export function LandlordSectionWorkspace({
                                   <span>{stringValue(property.address)}</span>
                                   <small>
                                     {stringValue(property.type).replaceAll("_", " ")}
-                                    {isMultiUnit
-                                      ? ` · ${propertyUnits.length} units`
-                                      : primaryUnit
-                                        ? ` · Unit ${stringValue(primaryUnit.unit.unitNumber, "—")}`
-                                        : isHouse
-                                          ? " · Entire house"
-                                          : " · No units yet"}
+                                    {propertyUnitsReady
+                                      ? isMultiUnit
+                                        ? ` · ${propertyUnits.length} units`
+                                        : primaryUnit
+                                          ? ` · Unit ${stringValue(primaryUnit.unit.unitNumber, "—")}`
+                                          : isHouse
+                                            ? " · Entire house"
+                                            : " · No units yet"
+                                      : progressPlaceholder(false, "property units", ["units"])}
                                   </small>
                                 </span>
                               </div>
                             </td>
                             <td data-label="Tenant & Lease">
-                              {isMultiUnit ? (
+                              {!propertyUnitsReady || !tenantRecordsReady ? (
+                                progressPlaceholder(
+                                  false,
+                                  "tenant information",
+                                  ["units", "tenancies", "tenants"],
+                                )
+                              ) : isMultiUnit ? (
                                 <>
                                   <strong className="property-ledger-tenant-label">
                                     {occupiedUnits > 1 ? (
@@ -4595,7 +5294,11 @@ export function LandlordSectionWorkspace({
                                   </strong>
                                   <span className="property-ledger-cell-note">
                                     {vacantUnits} vacant
-                                    {row.expiringLeases > 0 ? ` · ${plural(row.expiringLeases, "lease")} expiring` : ""}
+                                    {hasLoadedData("leases")
+                                      ? row.expiringLeases > 0
+                                        ? ` · ${plural(row.expiringLeases, "lease")} expiring`
+                                        : ""
+                                      : ""}
                                   </span>
                                 </>
                               ) : primaryUnit ? (
@@ -4613,12 +5316,16 @@ export function LandlordSectionWorkspace({
                                     <strong>{primaryUnit.upcomingTenancy ? "Upcoming tenancy" : "Vacant"}</strong>
                                   )}
                                   <span className={`property-ledger-cell-note${primaryUnit.leaseStatus === "CHANGES_REQUESTED" ? " is-lease-change-request" : ""}`}>
-                                    {primaryUnit.leaseStatus
-                                      ? <span className={primaryUnit.leaseStatus === "ACTIVE" ? "is-lease-active" : undefined}>{leaseStatusLabel(primaryUnit.leaseStatus)}</span>
-                                      : primaryUnit.occupied ? "No active lease" : "Ready for tenant"}
-                                    {primaryUnit.leaseEndDate
-                                      ? ` · Ends ${primaryUnit.leaseEndDate.slice(0, 10)}`
-                                      : ""}
+                                    {hasLoadedData("leases")
+                                      ? <>
+                                          {primaryUnit.leaseStatus
+                                            ? <span className={primaryUnit.leaseStatus === "ACTIVE" ? "is-lease-active" : undefined}>{leaseStatusLabel(primaryUnit.leaseStatus)}</span>
+                                            : primaryUnit.occupied ? "No active lease" : "Ready for tenant"}
+                                          {primaryUnit.leaseEndDate
+                                            ? ` · Ends ${primaryUnit.leaseEndDate.slice(0, 10)}`
+                                            : ""}
+                                        </>
+                                      : progressPlaceholder(false, "lease information", ["leases"])}
                                   </span>
                                 </>
                               ) : isHouse && houseTenancy ? (
@@ -4635,27 +5342,42 @@ export function LandlordSectionWorkspace({
                               )}
                             </td>
                             <td className="property-ledger-money-cell" data-label={`Rent · ${rentPeriodLabel(selectedRentPeriod)}`}>
-                              <strong>
-                                {isMultiUnit
-                                  ? `${formatAmount(row.collected, currency)} / ${formatAmount(row.expected, currency)}`
-                                  : primaryUnit
-                                    ? formatAmount(primaryUnit.rentAmount, currency)
-                                    : "—"}
-                              </strong>
-                              <span
-                                className={`property-ledger-rent-status is-${propertyRentStatusType.toLowerCase().replaceAll("_", "-")}`}
-                                title={propertyRentStatusType === "NOT_CHARGED"
-                                  ? `No non-void rent charge has been created for ${rentPeriodLabel(selectedRentPeriod)}. This does not mean rent is paid.`
-                                  : undefined}
-                              >
-                                {propertyRentStatusType === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
-                                {propertyRentStatusType === "PAID" && <Check size={10} aria-hidden="true" />}
-                                {propertyRentStatusText}
-                              </span>
+                              {propertyFinanceReady ? (
+                                <>
+                                  <strong>
+                                    {isMultiUnit
+                                      ? `${formatAmount(row.collected, currency)} / ${formatAmount(row.expected, currency)}`
+                                      : primaryUnit
+                                        ? formatAmount(primaryUnit.rentAmount, currency)
+                                        : "—"}
+                                  </strong>
+                                  <span
+                                    className={`property-ledger-rent-status is-${propertyRentStatusType.toLowerCase().replaceAll("_", "-")}`}
+                                    title={propertyRentStatusType === "NOT_CHARGED"
+                                      ? `No non-void rent charge has been created for ${rentPeriodLabel(selectedRentPeriod)}. This does not mean rent is paid.`
+                                      : undefined}
+                                  >
+                                    {propertyRentStatusType === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
+                                    {propertyRentStatusType === "PAID" && <Check size={10} aria-hidden="true" />}
+                                    {propertyRentStatusText}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  {progressPlaceholder(false, "property rent", ["units", "tenancies", "leases", "charges"])}
+                                  {progressPlaceholder(false, "rent status", ["units", "tenancies", "leases", "charges"])}
+                                </>
+                              )}
                             </td>
                             <td data-label="Alerts & Follow-up">
                               <div className="property-ledger-maintenance">
-                                {row.actionItems.length > 0 ? (
+                                {!propertyAlertsReady ? (
+                                  progressPlaceholder(
+                                    false,
+                                    "property alerts",
+                                    ["units", "tenancies", "leases", "charges", "deposits", "paymentReports", "requests", "inspections"],
+                                  )
+                                ) : row.actionItems.length > 0 ? (
                                   <button
                                     type="button"
                                     aria-label={`Attention needed for ${stringValue(property.name)}`}
@@ -4680,7 +5402,7 @@ export function LandlordSectionWorkspace({
                                     <button
                                       type="button"
                                       className="property-row-action-button is-secondary"
-                                      disabled={!canManageCurrentRecords}
+                                      disabled={!canManageCurrentRecords || !propertyUnitsReady}
                                       onClick={() => setPropertyAction({ type: "add-unit", propertyId })}
                                     >
                                       <Plus size={13} /> Add Unit
@@ -4701,6 +5423,7 @@ export function LandlordSectionWorkspace({
                                     <button
                                       type="button"
                                       className="property-row-action-button is-secondary"
+                                      disabled={!propertyLedgerReady}
                                       onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                     >
                                       Manage
@@ -4712,7 +5435,7 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className="property-row-action-button is-primary"
-                                        disabled={!canManageCurrentRecords}
+                                        disabled={!canManageCurrentRecords || !propertyFinanceReady}
                                         onClick={() => setPropertyAction({
                                           type: "rent",
                                           propertyId,
@@ -4724,6 +5447,7 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className="property-row-action-button is-secondary"
+                                        disabled={!propertyLedgerReady}
                                         onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                       >
                                         Manage
@@ -4733,6 +5457,7 @@ export function LandlordSectionWorkspace({
                                     <button
                                       type="button"
                                       className="property-row-action-button is-secondary"
+                                      disabled={!propertyLedgerReady}
                                       onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                     >
                                       Manage
@@ -4742,7 +5467,7 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className="property-row-action-button is-primary"
-                                        disabled={!canManageCurrentRecords}
+                                        disabled={!canManageCurrentRecords || !tenantRecordsReady}
                                         onClick={() => setPropertyAction({
                                           type: "assign",
                                           propertyId,
@@ -4754,6 +5479,7 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className="property-row-action-button is-secondary"
+                                        disabled={!propertyLedgerReady}
                                         onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                       >
                                         Manage
@@ -4766,7 +5492,10 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className={`property-row-action-button ${isHouse ? "is-primary" : "is-secondary"}`}
-                                        disabled={!canManageCurrentRecords}
+                                        disabled={
+                                          !canManageCurrentRecords ||
+                                          (isHouse ? !tenantRecordsReady : !propertyUnitsReady)
+                                        }
                                         onClick={() => setPropertyAction(
                                           isHouse
                                             ? { type: "assign", propertyId }
@@ -4779,6 +5508,7 @@ export function LandlordSectionWorkspace({
                                     <button
                                       type="button"
                                       className="property-row-action-button is-secondary"
+                                      disabled={!propertyLedgerReady}
                                       onClick={() => setPropertyAction({ type: "manage-property", propertyId })}
                                     >
                                       Manage
@@ -4811,7 +5541,9 @@ export function LandlordSectionWorkspace({
                                   </div>
                                 </td>
                                 <td data-label="Tenant & Lease">
-                                  {unit.tenantName ? (
+                                  {!tenantRecordsReady ? (
+                                    progressPlaceholder(false, "tenant information", ["tenancies", "tenants"])
+                                  ) : unit.tenantName ? (
                                     <strong className="property-ledger-tenant-label">
                                       <TenantAvatar
                                         organisationId={organisationId}
@@ -4823,31 +5555,48 @@ export function LandlordSectionWorkspace({
                                   ) : (
                                     <strong>{unit.upcomingTenancy ? "Upcoming tenancy" : "Vacant"}</strong>
                                   )}
-                                  <span className={`property-ledger-cell-note${unit.leaseStatus === "CHANGES_REQUESTED" ? " is-lease-change-request" : ""}`}>
-                                    {unit.leaseStatus
-                                      ? <span className={unit.leaseStatus === "ACTIVE" ? "is-lease-active" : undefined}>{leaseStatusLabel(unit.leaseStatus)}</span>
-                                      : unit.occupied ? "No active lease" : "Ready for tenant"}
-                                    {unit.leaseEndDate ? ` · Ends ${unit.leaseEndDate.slice(0, 10)}` : ""}
-                                  </span>
+                                  {tenantRecordsReady && (
+                                    <span className={`property-ledger-cell-note${unit.leaseStatus === "CHANGES_REQUESTED" ? " is-lease-change-request" : ""}`}>
+                                      {hasLoadedData("leases")
+                                        ? <>
+                                            {unit.leaseStatus
+                                              ? <span className={unit.leaseStatus === "ACTIVE" ? "is-lease-active" : undefined}>{leaseStatusLabel(unit.leaseStatus)}</span>
+                                              : unit.occupied ? "No active lease" : "Ready for tenant"}
+                                            {unit.leaseEndDate ? ` · Ends ${unit.leaseEndDate.slice(0, 10)}` : ""}
+                                          </>
+                                        : progressPlaceholder(false, "lease information", ["leases"])}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="property-ledger-money-cell" data-label={`Rent · ${rentPeriodLabel(selectedRentPeriod)}`}>
-                                  <strong>{formatAmount(unit.rentAmount, currency)}<small> /mo</small></strong>
-                                  <span className={`property-ledger-rent-status is-${unit.rentStatus.toLowerCase().replaceAll("_", "-")}`}>
-                                    {unit.rentStatus === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
-                                    {unit.rentStatus === "PAID" && <Check size={10} aria-hidden="true" />}
-                                    {unit.rentStatus === "NOT_DUE"
-                                      ? unit.rentStatusDetail ?? unitStatusLabel
-                                      : unitStatusLabel}
-                                  </span>
-                                  {unit.priorArrears > BigInt(0) && (
-                                    <span className="property-ledger-prior-arrears">
-                                      {formatAmount(unit.priorArrears, currency)} owed from earlier months
-                                    </span>
+                                  {propertyFinanceReady ? (
+                                    <>
+                                      <strong>{formatAmount(unit.rentAmount, currency)}<small> /mo</small></strong>
+                                      <span className={`property-ledger-rent-status is-${unit.rentStatus.toLowerCase().replaceAll("_", "-")}`}>
+                                        {unit.rentStatus === "NO_TENANTS" && <UserRound size={10} aria-hidden="true" />}
+                                        {unit.rentStatus === "PAID" && <Check size={10} aria-hidden="true" />}
+                                        {unit.rentStatus === "NOT_DUE"
+                                          ? unit.rentStatusDetail ?? unitStatusLabel
+                                          : unitStatusLabel}
+                                      </span>
+                                      {unit.priorArrears > BigInt(0) && (
+                                        <span className="property-ledger-prior-arrears">
+                                          {formatAmount(unit.priorArrears, currency)} owed from earlier months
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <>
+                                      {progressPlaceholder(false, "unit rent", ["units", "tenancies", "leases", "charges"])}
+                                      {progressPlaceholder(false, "unit rent status", ["units", "tenancies", "leases", "charges"])}
+                                    </>
                                   )}
                                 </td>
                                 <td data-label="Alerts & Follow-up">
                                   <div className="property-ledger-maintenance">
-                                    {unitAttentionItems.length > 0 ? (
+                                    {!propertyAlertsReady ? (
+                                      progressPlaceholder(false, "unit alerts", ["units", "tenancies", "leases", "charges", "deposits", "paymentReports", "requests", "inspections"])
+                                    ) : unitAttentionItems.length > 0 ? (
                                       <button
                                         type="button"
                                         className="property-ledger-maintenance-button"
@@ -4876,7 +5625,7 @@ export function LandlordSectionWorkspace({
                                         <button
                                           type="button"
                                           className="property-row-action-button is-primary"
-                                          disabled={!canManageCurrentRecords}
+                                          disabled={!canManageCurrentRecords || !propertyFinanceReady}
                                           onClick={() => setPropertyAction({
                                             type: "rent",
                                             propertyId,
@@ -4888,6 +5637,7 @@ export function LandlordSectionWorkspace({
                                         <button
                                           type="button"
                                           className="property-row-action-button is-secondary"
+                                          disabled={!propertyLedgerReady}
                                           onClick={() => setPropertyAction({
                                             type: "manage-property",
                                             propertyId,
@@ -4901,6 +5651,7 @@ export function LandlordSectionWorkspace({
                                       <button
                                         type="button"
                                         className="property-row-action-button is-secondary"
+                                        disabled={!propertyLedgerReady}
                                         onClick={() => setPropertyAction({
                                           type: "manage-property",
                                           propertyId,
@@ -4914,7 +5665,7 @@ export function LandlordSectionWorkspace({
                                         <button
                                           type="button"
                                           className="property-row-action-button is-primary"
-                                          disabled={!canManageCurrentRecords}
+                                          disabled={!canManageCurrentRecords || !tenantRecordsReady}
                                           onClick={() => setPropertyAction({
                                             type: "assign",
                                             propertyId,
@@ -4926,6 +5677,7 @@ export function LandlordSectionWorkspace({
                                         <button
                                           type="button"
                                           className="property-row-action-button is-secondary"
+                                          disabled={!propertyLedgerReady}
                                           onClick={() => setPropertyAction({
                                             type: "manage-property",
                                             propertyId,
@@ -4947,7 +5699,29 @@ export function LandlordSectionWorkspace({
                     {!visiblePropertyRows.length && (
                       <tr>
                         <td className="properties-empty-cell" colSpan={5}>
-                          {portfolioRows.length ? (
+                          {!hasLoadedData("properties") ? (
+                            failedDataKeys.has("properties") ? (
+                              <div className="properties-empty-state">
+                                <Building2 size={28} aria-hidden="true" />
+                                <strong>Properties could not be loaded</strong>
+                                <p>Check your connection and try again.</p>
+                                <button
+                                  className="property-ledger-primary-action"
+                                  type="button"
+                                  disabled={loading}
+                                  onClick={() => setRefreshKey((key) => key + 1)}
+                                >
+                                  <RefreshCw size={15} aria-hidden="true" />
+                                  Try again
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="properties-empty-state" role="status">
+                                <span className="property-ledger-progress-placeholder" aria-hidden="true" />
+                                <span>Loading properties…</span>
+                              </div>
+                            )
+                          ) : portfolioRows.length ? (
                             "No properties match those filters."
                           ) : (
                             <div className="properties-empty-state">
@@ -5228,16 +6002,17 @@ export function LandlordSectionWorkspace({
             </form>
           </section>
 
-          <section className="settings-card">
-            <div className="settings-card-heading">
-              <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
-              <div>
-                <h2>Saved landlord agreement profile</h2>
-                <p>Used to prefill landlord identity details in lease agreements.</p>
+          {organisationType === "LANDLORD" ? (
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Saved landlord agreement profile</h2>
+                  <p>Used to prefill landlord, approval and payment details in lease agreements.</p>
+                </div>
               </div>
-            </div>
-            <form className="settings-form" onSubmit={saveLandlordProfile}>
-              <div className="settings-fields-grid is-four-columns">
+              <form className="settings-form" onSubmit={saveLandlordProfile}>
+                <div className="settings-fields-grid is-four-columns">
                 <label className="settings-field">
                   <span>Landlord's full legal name</span>
                   <input
@@ -5277,15 +6052,78 @@ export function LandlordSectionWorkspace({
                     value={form.landlordTel ?? ""}
                   />
                 </label>
+                <label className="settings-field">
+                  <span>Landlord approval email</span>
+                  <input
+                    autoComplete="email"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={320}
+                    onChange={(event) => updateField("landlordApprovalEmail", event.target.value)}
+                    type="email"
+                    value={form.landlordApprovalEmail ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Preferred payment method</span>
+                  <select
+                    disabled={saving || loading || !canManageSettings}
+                    onChange={(event) => updateField("landlordPaymentMethod", event.target.value)}
+                    value={form.landlordPaymentMethod ?? ""}
+                  >
+                    <option value="">Choose later</option>
+                    <option value="BANK_TRANSFER">Bank transfer</option>
+                    <option value="MOBILE_MONEY">Mobile money</option>
+                    <option value="CASH">Cash</option>
+                  </select>
+                </label>
+                <label className="settings-field">
+                  <span>Bank or mobile money provider</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={160}
+                    onChange={(event) => updateField("landlordBankName", event.target.value)}
+                    value={form.landlordBankName ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Account / mobile money number</span>
+                  <input
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={80}
+                    onChange={(event) => updateField("landlordBankAccount", event.target.value)}
+                    value={form.landlordBankAccount ?? ""}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>Account holder name</span>
+                  <input
+                    autoComplete="name"
+                    disabled={saving || loading || !canManageSettings}
+                    maxLength={160}
+                    onChange={(event) => updateField("landlordBankAccountOwner", event.target.value)}
+                    value={form.landlordBankAccountOwner ?? ""}
+                  />
+                </label>
+                </div>
+                <div className="settings-form-actions">
+                  <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
+                    <Check size={16} aria-hidden="true" />
+                    Save landlord profile
+                  </button>
+                </div>
+              </form>
+            </section>
+          ) : (
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <span className="settings-card-icon"><UserRound size={18} aria-hidden="true" /></span>
+                <div>
+                  <h2>Landlord details</h2>
+                  <p>Management companies work with multiple owners. Enter each landlord’s identity and payment details in the relevant lease.</p>
+                </div>
               </div>
-              <div className="settings-form-actions">
-                <button className="settings-primary-button" disabled={saving || loading || !canManageSettings} type="submit">
-                  <Check size={16} aria-hidden="true" />
-                  Save landlord profile
-                </button>
-              </div>
-            </form>
-          </section>
+            </section>
+          )}
 
           <section className="settings-card settings-audit-card">
             <div className="settings-audit-heading">
@@ -5715,8 +6553,8 @@ export function LandlordSectionWorkspace({
             setTenantLeaseAssignmentTenant(null);
             setRefreshKey((key) => key + 1);
             setSuccess(emailSent
-              ? "Lease offer created and review email sent."
-              : "Lease offer created, but the review email could not be delivered.");
+              ? "Lease offer created. The review email was submitted to the tenant's saved email address."
+              : "Lease offer created, but your email provider did not accept the review email.");
             onUpdated();
           }}
         />
@@ -5732,8 +6570,8 @@ export function LandlordSectionWorkspace({
             setLeaseCreationOpen(false);
             setRefreshKey((key) => key + 1);
             setSuccess(emailSent
-              ? "Lease offer created and review email sent."
-              : "Lease offer created, but the review email could not be delivered.");
+              ? "Lease offer created. The review email was submitted to the tenant's saved email address."
+              : "Lease offer created, but your email provider did not accept the review email.");
             onUpdated();
           }}
         />
@@ -5752,8 +6590,8 @@ export function LandlordSectionWorkspace({
             closePropertyAction();
             setRefreshKey((key) => key + 1);
             setSuccess(emailSent
-              ? "Lease offer created and review email sent."
-              : "Lease offer created, but the review email could not be delivered.");
+              ? "Lease offer created. The review email was submitted to the tenant's saved email address."
+              : "Lease offer created, but your email provider did not accept the review email.");
             onUpdated();
           }}
         />
@@ -5776,8 +6614,8 @@ export function LandlordSectionWorkspace({
           onComplete={(emailSent) => {
             setLeaseResendSelection(null);
             setSuccess(emailSent
-              ? "Updated lease offer sent to the tenant."
-              : "Lease offer updated, but the review email could not be delivered.");
+              ? "Lease offer updated. The review email was submitted to the tenant's saved email address."
+              : "Lease offer updated, but your email provider did not accept the review email.");
             setRefreshKey((key) => key + 1);
             onUpdated();
           }}
@@ -5808,8 +6646,8 @@ export function LandlordSectionWorkspace({
           onComplete={(emailSent) => {
             setLeaseAmendmentSelection(null);
             setSuccess(emailSent
-              ? "Lease amendment sent to the tenant for approval."
-              : "Lease amendment created, but the review email could not be delivered.");
+              ? "Lease amendment created. The approval email was submitted to the tenant's saved email address."
+              : "Lease amendment created, but your email provider did not accept the approval email.");
             setRefreshKey((key) => key + 1);
             onUpdated();
           }}
@@ -5897,8 +6735,12 @@ export function LandlordSectionWorkspace({
             }
           }}
           onViewLeaseRequest={setLeaseRequestSelection}
-          onLeaseResent={(message) => {
-            setSuccess(message);
+          onLeaseResent={(message, emailSent) => {
+            if (emailSent) {
+              setSuccess(message);
+            } else {
+              setError(message);
+            }
             setRefreshKey((key) => key + 1);
             onUpdated();
           }}
@@ -6307,7 +7149,7 @@ function PropertyActionWorkspace({
   onAddUnit: () => void;
   onEditLease: (lease: ValueRecord) => void;
   onViewLeaseRequest: (lease: ValueRecord) => void;
-  onLeaseResent: (message: string) => void;
+  onLeaseResent: (message: string, emailSent: boolean) => void;
   canEdit: boolean;
   onEditProperty: () => void;
   onAttentionOpen: (item: PropertyAttentionItem) => void;
@@ -6616,6 +7458,7 @@ function PropertyActionWorkspace({
     })(),
   );
   const [rentStep, setRentStep] = useState<0 | 1>(0);
+  const [rentPaymentType, setRentPaymentType] = useState<"RENT" | "SECURITY_DEPOSIT">("RENT");
   const [selectedRentTenancyId, setSelectedRentTenancyId] = useState(() =>
     stringValue(details?.activeTenancy?.id, ""),
   );
@@ -6678,10 +7521,15 @@ function PropertyActionWorkspace({
   const [unitEditError, setUnitEditError] = useState<string | null>(null);
   const [leasePreview, setLeasePreview] = useState<{
     leaseId: string;
-    url: string;
+    document: LeaseAgreementDocumentData;
   } | null>(null);
   const [leasePreviewLoadingId, setLeasePreviewLoadingId] = useState<string | null>(null);
   const [leaseResendingId, setLeaseResendingId] = useState<string | null>(null);
+  const [leaseResendFeedback, setLeaseResendFeedback] = useState<{
+    leaseId: string;
+    status: "pending" | "success" | "error";
+    message: string;
+  } | null>(null);
   const [unitEditForm, setUnitEditForm] = useState(() => ({
     unitNumber: stringValue(unit?.unitNumber, ""),
     floor: stringValue(unit?.floor, ""),
@@ -6702,12 +7550,6 @@ function PropertyActionWorkspace({
   const houseBedrooms = isHouse ? stringValue(activePropertyUnits[0]?.bedrooms, "") : "";
   const houseBathrooms = isHouse ? stringValue(activePropertyUnits[0]?.bathrooms, "") : "";
   const hasLease = Boolean(details?.activeTenancy || details?.upcomingTenancy);
-
-  useEffect(() => {
-    if (!leasePreview) return;
-    const { url } = leasePreview;
-    return () => URL.revokeObjectURL(url);
-  }, [leasePreview]);
 
   const onLeasePreviewReady = useCallback((_ready: boolean) => {}, []);
 
@@ -6733,7 +7575,7 @@ function PropertyActionWorkspace({
 
       setLeasePreview({
         leaseId,
-        url: URL.createObjectURL(await response.blob()),
+        document: await response.json() as LeaseAgreementDocumentData,
       });
     } catch (requestError) {
       setError(
@@ -6755,22 +7597,35 @@ function PropertyActionWorkspace({
       return;
     }
     setLeaseResendingId(leaseId);
+    setLeaseResendFeedback({
+      leaseId,
+      status: "pending",
+      message: "Sending the review email…",
+    });
     setError(null);
     try {
       const result = await apiRequest<{ emailSent?: boolean }>(
         `${base}/leases/${leaseId}/tenant-lease-onboardings/resend`,
         { method: "POST", body: JSON.stringify({}) },
       );
-      onLeaseResent(
-        result.emailSent
-          ? "Lease review link resent to the tenant."
-          : "Lease remains pending, but the review email could not be delivered.",
-      );
+      const emailSent = result.emailSent === true;
+      const message = emailSent
+        ? "Review email accepted by the email provider for delivery."
+        : "Lease remains pending, but the email provider did not accept the review email.";
+      setLeaseResendFeedback({
+        leaseId,
+        status: emailSent ? "success" : "error",
+        message,
+      });
+      onLeaseResent(message, emailSent);
     } catch (requestError) {
-      setError(
+      const message =
         requestError instanceof Error
           ? requestError.message
-          : "The lease review email could not be resent.",
+          : "The lease review email could not be resent.";
+      setLeaseResendFeedback({ leaseId, status: "error", message });
+      setError(
+        message,
       );
     } finally {
       setLeaseResendingId(null);
@@ -7183,6 +8038,10 @@ function PropertyActionWorkspace({
   const currentUnitDeposit = unitDeposits.find(
     (deposit) => stringValue(nested(deposit, "tenancy", "id"), "") === tenancyId,
   );
+  const isSecurityDepositPayment = rentPaymentType === "SECURITY_DEPOSIT";
+  const remainingDepositAmount = currentUnitDeposit
+    ? amountMinorUnits(currentUnitDeposit.requiredAmount) - amountMinorUnits(currentUnitDeposit.receivedAmount)
+    : BigInt(0);
   const totalUnitDepositHeld = unitDeposits.length
     ? unitDeposits.reduce((total, deposit) => total + amountMinorUnits(deposit.heldBalance), BigInt(0))
     : details?.depositHeld;
@@ -7199,9 +8058,11 @@ function PropertyActionWorkspace({
       const periods = rowsFor(payment, "allocations")
         .map((allocation) => stringValue(nested(allocation, "rentCharge", "period"), ""))
         .filter(Boolean);
-      const title = periods.length
-        ? `${rentPeriodLabel(periods[0])} Rent`
-        : stringValue(payment.note, "Rent payment");
+      const title = payment.paymentType === "SECURITY_DEPOSIT"
+        ? "Security deposit received"
+        : periods.length
+          ? `${rentPeriodLabel(periods[0])} Rent`
+          : stringValue(payment.note, "Rent payment");
       const details = [
         stringValue(payment.receivedAt, "").slice(0, 10),
         stringValue(payment.method, "").replaceAll("_", " "),
@@ -7283,6 +8144,22 @@ function PropertyActionWorkspace({
     setRentForm((current) => ({
       ...current,
       amount: rentAmountForPeriod(value, current.rentPeriod),
+    }));
+  }
+
+  function selectRentPaymentType(value: "RENT" | "SECURITY_DEPOSIT") {
+    setRentPaymentType(value);
+    setRentStep(0);
+    setSelectedRentPaymentReportId(null);
+    setRentForm((current) => ({
+      ...current,
+      amount: value === "SECURITY_DEPOSIT"
+        ? minorUnitsInput(
+            remainingDepositAmount > BigInt(0) ? remainingDepositAmount : BigInt(0),
+            currency,
+          )
+        : rentAmountForPeriod(selectedRentTenancyId, current.rentPeriod),
+      note: value === "SECURITY_DEPOSIT" ? "Security deposit received" : "Rent payment",
     }));
   }
 
@@ -7510,9 +8387,13 @@ function PropertyActionWorkspace({
         receivedAmount <= BigInt(0) ||
         !rentForm.method ||
         !rentForm.receivedAt ||
-        !rentForm.rentPeriod
+        (!isSecurityDepositPayment && !rentForm.rentPeriod)
       ) {
-        setError("Select the rent month and enter a positive amount, payment channel and received date.");
+        setError(
+          isSecurityDepositPayment
+            ? "Enter a positive deposit amount, payment channel and received date."
+            : "Select the rent month and enter a positive amount, payment channel and received date.",
+        );
         return;
       }
       if (currency === "RWF" && receivedAmount % BigInt(100) !== BigInt(0)) {
@@ -7520,7 +8401,7 @@ function PropertyActionWorkspace({
         return;
       }
       setError(null);
-      if (!selectedRentPaymentReportId) {
+      if (!selectedRentPaymentReportId && !isSecurityDepositPayment) {
         setRentStep(1);
         return;
       }
@@ -7544,11 +8425,16 @@ function PropertyActionWorkspace({
         body: JSON.stringify({
           tenantId: stringValue(nested(rentTenancy, "tenant", "id"), ""),
           tenancyId: stringValue(rentTenancy.id, ""),
+          paymentType: rentPaymentType,
           ...(selectedRentPaymentReportId
             ? { tenantPaymentReportId: selectedRentPaymentReportId }
             : {}),
-          allocationStrategy: "PERIOD",
-          rentPeriod: rentForm.rentPeriod,
+          ...(!isSecurityDepositPayment
+            ? {
+                allocationStrategy: "PERIOD",
+                rentPeriod: rentForm.rentPeriod,
+              }
+            : {}),
           amount: rentForm.amount,
           method: rentForm.method,
           ...(rentForm.reference.trim() ? { reference: rentForm.reference.trim() } : {}),
@@ -7563,7 +8449,9 @@ function PropertyActionWorkspace({
           ? result.tenantNotified
             ? "Tenant payment report confirmed and allocated. The confirmation email was sent."
             : "Tenant payment report confirmed and allocated. The tenant could not be emailed."
-          : "Rent payment recorded and tagged User Recorded.",
+          : isSecurityDepositPayment
+            ? "Security deposit recorded in the payment and deposit ledgers."
+            : "Rent payment recorded and tagged User Recorded.",
         result.payment.id,
       );
     } catch (requestError) {
@@ -7703,12 +8591,18 @@ function PropertyActionWorkspace({
     : action.type === "assign"
       ? "Assign tenant"
       : action.type === "rent"
-          ? rentPaymentReportSelected ? "Allocate Tenant Payment" : "Record Rent Payment"
+          ? rentPaymentReportSelected
+            ? "Allocate Tenant Payment"
+            : isSecurityDepositPayment
+              ? "Record Security Deposit"
+              : "Record Rent Payment"
         : "Manage unit";
   const subtitle = action.type === "rent"
       ? rentPaymentReportSelected
         ? "Review the tenant-submitted details and confirm their allocation to rent."
-        : "User Recorded · not independently verified by a bank or payment provider."
+        : isSecurityDepositPayment
+          ? "Record a security deposit receipt in the deposit and payment ledgers."
+          : "User Recorded · not independently verified by a bank or payment provider."
     : `${stringValue(property.name)}${unit ? ` · Unit ${stringValue(unit.unitNumber)}` : ""}`;
   const isRightDrawer = action.type === "rent" || action.type === "add-unit";
   const isManagePage =
@@ -7745,15 +8639,25 @@ function PropertyActionWorkspace({
             <div className="rent-payment-header">
               <div>
                 <h2 id="property-action-drawer-title">
-                  {rentPaymentReportSelected ? "Allocate Tenant Payment" : "Record Rent Payment"}
+                  {rentPaymentReportSelected
+                    ? "Allocate Tenant Payment"
+                    : isSecurityDepositPayment
+                      ? "Record Security Deposit"
+                      : "Record Rent Payment"}
                   <span className="rent-payment-user-recorded">
-                    {rentPaymentReportSelected ? "Tenant Reported" : "User Recorded"}
+                    {rentPaymentReportSelected
+                      ? "Tenant Reported"
+                      : isSecurityDepositPayment
+                        ? "Deposit Receipt"
+                        : "User Recorded"}
                   </span>
                 </h2>
                 <p>
                   {rentPaymentReportSelected
                     ? "Payment details are from the tenant report. Review the allocation before confirming."
-                    : `Step ${rentStep + 1} of 2 · Manual payment entry & selected-month allocation`}
+                    : isSecurityDepositPayment
+                      ? "Step 1 of 1 · Deposit receipt"
+                      : `Step ${rentStep + 1} of 2 · Manual payment entry & selected-month allocation`}
                 </p>
               </div>
               <button
@@ -7766,7 +8670,7 @@ function PropertyActionWorkspace({
                 <X size={17} />
               </button>
             </div>
-            {!rentPaymentReportSelected && (
+            {!rentPaymentReportSelected && !isSecurityDepositPayment && (
               <ol className="rent-payment-steps" aria-label="Payment steps">
                 <li className={rentStep === 0 ? "is-current" : "is-complete"} aria-current={rentStep === 0 ? "step" : undefined}>
                   <span>1.</span> Payment Details
@@ -8042,7 +8946,33 @@ function PropertyActionWorkspace({
                     This unit has no active tenancy. You can review the rent form, but a tenant must be assigned before a payment can be recorded.
                   </p>
                 )}
-                {rentPaymentReports.length > 0 && (
+                <fieldset className="rent-payment-method-field">
+                  <legend>Payment Type</legend>
+                  <div role="group" aria-label="Payment type" className="rent-payment-methods">
+                    <button
+                      type="button"
+                      aria-pressed={!isSecurityDepositPayment}
+                      className={!isSecurityDepositPayment ? "is-selected" : ""}
+                      onClick={() => selectRentPaymentType("RENT")}
+                      disabled={saving}
+                    >
+                      Rent payment
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={isSecurityDepositPayment}
+                      className={isSecurityDepositPayment ? "is-selected" : ""}
+                      onClick={() => selectRentPaymentType("SECURITY_DEPOSIT")}
+                      disabled={saving || !currentUnitDeposit}
+                    >
+                      Security deposit
+                    </button>
+                  </div>
+                  {!currentUnitDeposit && (
+                    <small>No security deposit is configured for this tenancy.</small>
+                  )}
+                </fieldset>
+                {rentPaymentReports.length > 0 && !isSecurityDepositPayment && (
                   <section className="property-rent-tenant-reports" aria-label="Tenant payment reports">
                     <header>
                       <strong>Tenant-reported payments</strong>
@@ -8197,7 +9127,7 @@ function PropertyActionWorkspace({
                       </section>
                     )}
                   </>
-                ) : rentPaymentReports.length === 0 ? (
+                ) : rentPaymentReports.length === 0 || isSecurityDepositPayment ? (
                   <>
                 <label className="rent-payment-field">
                   <span>Property / Unit &amp; Tenant</span>
@@ -8237,7 +9167,8 @@ function PropertyActionWorkspace({
                     <ChevronDown size={16} aria-hidden="true" />
                   </span>
                 </label>
-                <section className="rent-payment-balance-card" aria-label="Selected month rent balance and monthly rate">
+                {!isSecurityDepositPayment ? (
+                  <section className="rent-payment-balance-card" aria-label="Selected month rent balance and monthly rate">
                   <div>
                     <span>{rentPeriodLabel(rentForm.rentPeriod)} Balance</span>
                     <strong>{formatAmount(totalOpenBalance, currency)}</strong>
@@ -8246,7 +9177,20 @@ function PropertyActionWorkspace({
                     <span>Monthly Rate</span>
                     <strong>{formatAmount(rentMonthlyRate, currency)}</strong>
                   </div>
-                </section>
+                  </section>
+                ) : (
+                  <section className="rent-payment-balance-card" aria-label="Security deposit balance">
+                    <div>
+                      <span>Required deposit</span>
+                      <strong>{formatAmount(currentUnitDeposit?.requiredAmount, currency)}</strong>
+                    </div>
+                    <div>
+                      <span>Remaining to receive</span>
+                      <strong>{formatAmount(remainingDepositAmount, currency)}</strong>
+                    </div>
+                  </section>
+                )}
+                {!isSecurityDepositPayment && (
                 <label className="rent-payment-field">
                   <span>Rent Month Being Paid</span>
                   <span className="rent-payment-select-wrap">
@@ -8264,6 +9208,7 @@ function PropertyActionWorkspace({
                     <ChevronDown size={16} aria-hidden="true" />
                   </span>
                 </label>
+                )}
                 <label className="rent-payment-field rent-payment-amount-field">
                   <span>Amount Received ({currency})</span>
                   <input
@@ -8459,14 +9404,24 @@ function PropertyActionWorkspace({
               <button
                 className="dashboard-primary-button"
                 type="submit"
-                disabled={saving || showRentRejectionForm || !rentTenancy || (rentPaymentReports.length > 0 && !rentPaymentReportSelected)}
+                disabled={
+                  saving ||
+                  showRentRejectionForm ||
+                  !rentTenancy ||
+                  (isSecurityDepositPayment && !currentUnitDeposit) ||
+                  (!isSecurityDepositPayment && rentPaymentReports.length > 0 && !rentPaymentReportSelected)
+                }
               >
                 {saving
                   ? rentPaymentReportSelected ? "Allocating…" : "Recording…"
                   : rentStep === 0
                     ? rentPaymentReportSelected
                       ? <><Check size={13} aria-hidden="true" /> Confirm &amp; allocate</>
-                      : rentPaymentReports.length > 0 ? "Select a tenant report" : "Review Allocation →"
+                      : rentPaymentReports.length > 0 && !isSecurityDepositPayment
+                        ? "Select a tenant report"
+                        : isSecurityDepositPayment
+                          ? "Record Security Deposit"
+                          : "Review Allocation →"
                     : <><Check size={13} aria-hidden="true" /> Confirm &amp; Generate Receipt</>}
               </button>
             </footer>
@@ -8706,9 +9661,10 @@ function PropertyActionWorkspace({
                                 <div className="unit-lease-summary-actions">
                                   {canEdit && latestSnapshot && (
                                     leasePreview?.leaseId === leaseId ? (
-                                      <LeaseAgreementPdfPreview
-                                        key={leasePreview.url}
-                                        src={leasePreview.url}
+                                      <LeaseAgreementDocumentReader
+                                        key={leasePreview.leaseId}
+                                        document={leasePreview.document}
+                                        fileName={`PropEase-Lease-${leasePreview.document.reference}.pdf`}
                                         onReady={onLeasePreviewReady}
                                         openLabel="Open lease"
                                       />
@@ -8754,6 +9710,14 @@ function PropertyActionWorkspace({
                                     </button>
                                   )}
                                 </div>
+                                {leaseResendFeedback?.leaseId === leaseId && (
+                                  <p
+                                    className={`unit-lease-resend-feedback is-${leaseResendFeedback.status}`}
+                                    role={leaseResendFeedback.status === "error" ? "alert" : "status"}
+                                  >
+                                    {leaseResendFeedback.message}
+                                  </p>
+                                )}
                               </div>
                             </article>
                             );
@@ -8943,7 +9907,11 @@ function PropertyActionWorkspace({
                                       <span>Unit {unitNumber}</span>
                                     </div>
                                   </td>
-                                  <td>{rentPeriods.map(rentPeriodLabel).join(", ") || "—"}</td>
+                                  <td>
+                                    {payment.paymentType === "SECURITY_DEPOSIT"
+                                      ? "Security deposit"
+                                      : rentPeriods.map(rentPeriodLabel).join(", ") || "—"}
+                                  </td>
                                   <td>
                                     <div className="property-payment-method-cell">
                                       <strong>{paymentMethod}</strong>
@@ -9318,9 +10286,10 @@ function PropertyActionWorkspace({
                                   </small>
                                   {hasGeneratedAgreement && (
                                     leasePreview?.leaseId === leaseId ? (
-                                      <LeaseAgreementPdfPreview
-                                        key={leasePreview.url}
-                                        src={leasePreview.url}
+                                      <LeaseAgreementDocumentReader
+                                        key={leasePreview.leaseId}
+                                        document={leasePreview.document}
+                                        fileName={`PropEase-Lease-${leasePreview.document.reference}.pdf`}
                                         onReady={onLeasePreviewReady}
                                         openLabel="Open lease"
                                       />
@@ -9465,9 +10434,10 @@ function PropertyActionWorkspace({
                                 <div className="unit-lease-summary-actions">
                                   {hasGeneratedAgreement && (
                                     leasePreview?.leaseId === leaseId ? (
-                                      <LeaseAgreementPdfPreview
-                                        key={leasePreview.url}
-                                        src={leasePreview.url}
+                                      <LeaseAgreementDocumentReader
+                                        key={leasePreview.leaseId}
+                                        document={leasePreview.document}
+                                        fileName={`PropEase-Lease-${leasePreview.document.reference}.pdf`}
                                         onReady={onLeasePreviewReady}
                                         openLabel="Open lease"
                                       />
@@ -9513,6 +10483,14 @@ function PropertyActionWorkspace({
                                   </button>
                                   )}
                                 </div>
+                                {leaseResendFeedback?.leaseId === leaseId && (
+                                  <p
+                                    className={`unit-lease-resend-feedback is-${leaseResendFeedback.status}`}
+                                    role={leaseResendFeedback.status === "error" ? "alert" : "status"}
+                                  >
+                                    {leaseResendFeedback.message}
+                                  </p>
+                                )}
                               </div>
                             </article>
                           );
@@ -10508,12 +11486,18 @@ function TenantLeaseOnboardingDialog({
       .then(({ organisation }) => {
         if (cancelled) return;
         const profile = record(organisation);
-        setOrganisationType(stringValue(profile.type, ""));
+        const type = stringValue(profile.type, "");
+        setOrganisationType(type);
         setSavedLandlordProfile({
           landlordLegalName: stringValue(profile.landlordLegalName, ""),
           landlordId: stringValue(profile.landlordId, ""),
           landlordIdPlace: stringValue(profile.landlordIdPlace, ""),
           landlordTel: stringValue(profile.landlordTel, ""),
+          landlordApprovalEmail: stringValue(profile.landlordApprovalEmail, ""),
+          landlordPaymentMethod: stringValue(profile.landlordPaymentMethod, ""),
+          landlordBankName: stringValue(profile.landlordBankName, ""),
+          landlordBankAccount: stringValue(profile.landlordBankAccount, ""),
+          landlordBankAccountOwner: stringValue(profile.landlordBankAccountOwner, ""),
         });
         setProfileError("");
       })
@@ -10596,27 +11580,50 @@ function TenantLeaseOnboardingDialog({
       landlordId: savedLandlordProfile.landlordId || current.landlordId,
       landlordIdPlace: savedLandlordProfile.landlordIdPlace || current.landlordIdPlace,
       landlordTel: savedLandlordProfile.landlordTel || current.landlordTel,
+      landlordApprovalEmail:
+        savedLandlordProfile.landlordApprovalEmail || current.landlordApprovalEmail,
+      paymentMethod: savedLandlordProfile.landlordPaymentMethod || current.paymentMethod,
+      paymentBankName: savedLandlordProfile.landlordBankName || current.paymentBankName,
+      paymentAccount: savedLandlordProfile.landlordBankAccount || current.paymentAccount,
+      paymentAccountOwner:
+        savedLandlordProfile.landlordBankAccountOwner || current.paymentAccountOwner,
     }));
     setProfileError("");
     markAgreementStageEdited();
   }
 
   function applyKigaliDefaults() {
+    const landlordProfile = savedLandlordProfile;
     invalidatePreview();
     setValues((current) => ({ ...current, depositAmount: current.rentAmount }));
     setAgreementValues((current) => ({
       ...current,
-      ...(savedLandlordProfile?.landlordLegalName
-        ? { landlordName: savedLandlordProfile.landlordLegalName }
+      ...(landlordProfile?.landlordLegalName
+        ? { landlordName: landlordProfile.landlordLegalName }
         : {}),
-      ...(savedLandlordProfile?.landlordId
-        ? { landlordId: savedLandlordProfile.landlordId }
+      ...(landlordProfile?.landlordId
+        ? { landlordId: landlordProfile.landlordId }
         : {}),
-      ...(savedLandlordProfile?.landlordIdPlace
-        ? { landlordIdPlace: savedLandlordProfile.landlordIdPlace }
+      ...(landlordProfile?.landlordIdPlace
+        ? { landlordIdPlace: landlordProfile.landlordIdPlace }
         : {}),
-      ...(savedLandlordProfile?.landlordTel
-        ? { landlordTel: savedLandlordProfile.landlordTel }
+      ...(landlordProfile?.landlordTel
+        ? { landlordTel: landlordProfile.landlordTel }
+        : {}),
+      ...(landlordProfile?.landlordApprovalEmail
+        ? { landlordApprovalEmail: landlordProfile.landlordApprovalEmail }
+        : {}),
+      ...(landlordProfile?.landlordPaymentMethod
+        ? { paymentMethod: landlordProfile.landlordPaymentMethod }
+        : {}),
+      ...(landlordProfile?.landlordBankName
+        ? { paymentBankName: landlordProfile.landlordBankName }
+        : {}),
+      ...(landlordProfile?.landlordBankAccount
+        ? { paymentAccount: landlordProfile.landlordBankAccount }
+        : {}),
+      ...(landlordProfile?.landlordBankAccountOwner
+        ? { paymentAccountOwner: landlordProfile.landlordBankAccountOwner }
         : {}),
       renewalNoticeDays: "30",
       depositReturnDays: "30",
@@ -10625,7 +11632,7 @@ function TenantLeaseOnboardingDialog({
       increaseNoticeDays: "60",
     }));
     setProfileError(
-      savedLandlordProfile && Object.values(savedLandlordProfile).some(Boolean)
+      landlordProfile && Object.values(landlordProfile).some(Boolean)
         ? ""
         : "Save the landlord profile in Organisation settings to auto-fill legal identity details.",
     );
@@ -10751,7 +11758,10 @@ function TenantLeaseOnboardingDialog({
         terms: values.terms.trim()
           ? { additionalTerms: values.terms.trim() }
           : undefined,
-        agreement: serializeLeaseAgreementValues(agreementValues),
+        agreement: {
+          ...serializeLeaseAgreementValues(agreementValues),
+          managementCompanyMode: managementMode,
+        },
       },
     };
   }
@@ -12257,7 +13267,8 @@ function TenantLeaseResendDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [previewing, setPreviewing] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewDocument, setPreviewDocument] = useState<LeaseAgreementDocumentData | null>(null);
+  const [previewGeneration, setPreviewGeneration] = useState(0);
   const [previewReady, setPreviewReady] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const latestSnapshot = rowsFor(
@@ -12301,18 +13312,13 @@ function TenantLeaseResendDialog({
     }));
   };
   function invalidatePreview() {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(null);
+    setPreviewDocument(null);
     setPreviewReady(false);
   }
   function updateAgreement(name: string, value: string) {
     invalidatePreview();
     setAgreementValues((current) => ({ ...current, [name]: value }));
   }
-  useEffect(() => () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-  }, [previewUrl]);
-
   function buildPayload() {
     return {
       propertyId,
@@ -12360,8 +13366,10 @@ function TenantLeaseResendDialog({
         const message = Array.isArray(body?.message) ? body.message.join(". ") : body?.message;
         throw new Error(message || `Preview request failed (${response.status})`);
       }
+      const document = await response.json() as LeaseAgreementDocumentData;
       invalidatePreview();
-      setPreviewUrl(URL.createObjectURL(await response.blob()));
+      setPreviewDocument(document);
+      setPreviewGeneration((generation) => generation + 1);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "The agreement preview could not be generated.");
     } finally {
@@ -12449,14 +13457,21 @@ function TenantLeaseResendDialog({
             <h3 className="lease-agreement-resend-heading">Agreement details</h3>
             <LeaseAgreementFields values={agreementValues} onChange={updateAgreement} />
             <p className="lease-agreement-intro">Previewing is optional. Resending uses the latest details above to send the updated agreement to the tenant.</p>
-            {previewUrl && (
+            {previewDocument && (
               <div className="lease-agreement-preview">
                 <h4>Updated agreement preview</h4>
-                <LeaseAgreementPdfPreview src={previewUrl} onReady={setPreviewReady} />
+                <LeaseAgreementDocumentReader
+                  key={previewGeneration}
+                  document={previewDocument}
+                  fileName={`PropEase-Lease-${previewDocument.reference}.pdf`}
+                  onReady={setPreviewReady}
+                  openLabel="View agreement preview"
+                  presentation="modal"
+                />
               </div>
             )}
-            {previewUrl && previewReady && (
-              <p className="lease-agreement-intro" role="status">The updated preview is ready; you can resend without opening it.</p>
+            {previewDocument && previewReady && (
+              <p className="lease-agreement-intro" role="status">The updated agreement preview is ready.</p>
             )}
             {error && <p className="property-onboarding-error" role="alert">{error}</p>}
           </div>
@@ -12464,7 +13479,7 @@ function TenantLeaseResendDialog({
             <button className="dashboard-secondary-button" type="button" onClick={onClose} disabled={saving}>Cancel</button>
             <button className="dashboard-secondary-button" type="button" onClick={() => void generatePreview()} disabled={saving || previewing}>
               {previewing ? <LoaderCircle className="landlord-spinner" size={15} /> : <FileText size={15} />}
-              {previewing ? "Generating preview…" : previewUrl ? "Regenerate preview" : "Generate preview"}
+              {previewing ? "Generating preview…" : previewDocument ? "Regenerate preview" : "Generate preview"}
             </button>
             <button className="dashboard-primary-button" type="submit" disabled={saving}>
               {saving ? <LoaderCircle className="landlord-spinner" size={15} /> : <Send size={15} />}

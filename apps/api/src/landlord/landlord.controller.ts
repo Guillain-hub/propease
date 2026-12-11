@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Header,
+  HttpCode,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -13,6 +14,7 @@ import {
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import type { RawBodyRequest } from '@nestjs/common';
 import { MembershipRole, Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator.js';
@@ -20,6 +22,7 @@ import { JwtAccessGuard } from '../auth/jwt-access.guard.js';
 import type { AccessTokenClaims } from '../auth/auth.types.js';
 import { OrganisationAccessGuard } from '../organisations/organisation-access.guard.js';
 import { PdfService } from '../documents/pdf.service.js';
+import type { LeaseAgreementDocumentData } from '../documents/lease-agreement-document-data.js';
 import {
   AssignTenantInput,
   BatchUnitInput,
@@ -430,17 +433,13 @@ export class LandlordController {
     @CurrentUser() user: AccessTokenClaims,
     @Req() request: Request,
     @Body() input: CreateTenantLeaseOnboardingInput,
-  ): Promise<StreamableFile> {
-    const pdf = await this.leaseOnboarding.preview(
+  ): Promise<LeaseAgreementDocumentData> {
+    return this.leaseOnboarding.preview(
       organisationId,
       user.sub,
       actorRole(request),
       input,
     );
-    return new StreamableFile(pdf, {
-      type: 'application/pdf',
-      disposition: 'inline; filename="lease-agreement-preview.pdf"',
-    });
   }
 
   @Post('leases/:leaseId/amendments')
@@ -504,17 +503,13 @@ export class LandlordController {
     @Param('leaseId', ParseUUIDPipe) leaseId: string,
     @CurrentUser() user: AccessTokenClaims,
     @Req() request: Request,
-  ): Promise<StreamableFile> {
-    const pdf = await this.leaseOnboarding.getManagerAgreementDocument(
+  ): Promise<LeaseAgreementDocumentData> {
+    return this.leaseOnboarding.getManagerAgreementData(
       organisationId,
       user.sub,
       actorRole(request),
       leaseId,
     );
-    return new StreamableFile(pdf, {
-      type: 'application/pdf',
-      disposition: 'inline; filename="lease-agreement.pdf"',
-    });
   }
 
   @Patch('leases/:leaseId/status')
@@ -1189,6 +1184,18 @@ export class TenantLeaseReviewController {
     return this.leaseOnboarding.respond(token, input);
   }
 
+  @Post('signing')
+  @Header('Cache-Control', 'no-store')
+  startSigning(@Param('token') token: string) {
+    return this.leaseOnboarding.startDocuSignSigning(token);
+  }
+
+  @Post('signing/complete')
+  @Header('Cache-Control', 'no-store')
+  completeSigning(@Param('token') token: string) {
+    return this.leaseOnboarding.completeDocuSignSigning(token);
+  }
+
   @Get('document')
   @Header('Cache-Control', 'no-store')
   async document(@Param('token') token: string): Promise<StreamableFile> {
@@ -1197,6 +1204,20 @@ export class TenantLeaseReviewController {
       type: 'application/pdf',
       disposition: 'inline; filename="lease-agreement.pdf"',
     });
+  }
+}
+
+@Controller('webhooks/docusign')
+export class DocuSignConnectController {
+  constructor(private readonly leaseOnboarding: TenantLeaseOnboardingService) {}
+
+  @Post('connect')
+  @HttpCode(200)
+  handleConnect(@Req() request: RawBodyRequest<Request>) {
+    return this.leaseOnboarding.handleDocuSignConnect(
+      request.rawBody,
+      request.headers,
+    );
   }
 }
 

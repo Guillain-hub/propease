@@ -30,6 +30,8 @@ import { UpdateAccountProfileDto } from './dto/update-account-profile.dto.js';
 import { RequestEmailLoginCodeDto } from './dto/request-email-login-code.dto.js';
 import { VerifyEmailLoginCodeDto } from './dto/verify-email-login-code.dto.js';
 import { CompleteOnboardingDto } from './dto/complete-onboarding.dto.js';
+import { CompleteInvitationSetupDto } from './dto/complete-invitation-setup.dto.js';
+import { SetupTenantPasswordDto } from './dto/setup-tenant-password.dto.js';
 import type { AccessTokenClaims } from './auth.types.js';
 import type { AuthAccountProfile, AuthTokens } from './auth.service.js';
 
@@ -245,10 +247,12 @@ export class AuthController {
         302,
         this.auth.frontendUrl(
           failedFlow === 'tenant'
-            ? '/login?flow=tenant&authError=google'
+            ? '/login?flow=tenant&googleFallback=otp'
             : failedFlow === 'register'
               ? '/register?authError=google'
-              : '/login?authError=google',
+              : providerError === 'interaction_required'
+                ? '/login?googleFallback=otp'
+                : '/login?authError=google',
         ),
       );
     }
@@ -325,6 +329,32 @@ export class AuthController {
     @Body() input: CompleteOnboardingDto,
   ) {
     return this.auth.completeOnboarding(user.sub, input);
+  }
+
+  @Post('invitation/setup')
+  @UseGuards(JwtAccessGuard)
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  completeInvitationSetup(
+    @CurrentUser() user: AccessTokenClaims,
+    @Body() input: CompleteInvitationSetupDto,
+  ) {
+    return this.auth.completeInvitationSetup(user.sub, input);
+  }
+
+  @Post('tenant/setup-password')
+  @UseGuards(JwtAccessGuard)
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  setupTenantPassword(
+    @CurrentUser() user: AccessTokenClaims,
+    @Body() input: SetupTenantPasswordDto,
+  ) {
+    return this.auth.setupTenantPassword(
+      user.sub,
+      input.password,
+      input.confirmPassword,
+    );
   }
 
   @Patch('password')

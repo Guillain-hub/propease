@@ -7,6 +7,7 @@ import { FilesModule } from '../files/files.module.js';
 import { NotificationsModule } from '../notifications/notifications.module.js';
 import {
   LandlordController,
+  DocuSignConnectController,
   TenantLeaseTerminationReviewController,
   TenantLeaseReviewController,
   TeamInvitationController,
@@ -20,6 +21,7 @@ import { TenantPortalService } from './tenant-portal.service.js';
 import { TenantLeaseOnboardingService } from './tenant-lease-onboarding.service.js';
 import { LandlordPermissionsGuard } from './landlord-permissions.guard.js';
 import { LandlordSubscriptionModule } from './landlord-subscription.module.js';
+import { DocuSignService } from './docusign.service.js';
 
 @Module({
   imports: [
@@ -33,6 +35,7 @@ import { LandlordSubscriptionModule } from './landlord-subscription.module.js';
   ],
   controllers: [
     LandlordController,
+    DocuSignConnectController,
     TenantLeaseReviewController,
     TenantLeaseTerminationReviewController,
     TeamInvitationController,
@@ -43,6 +46,7 @@ import { LandlordSubscriptionModule } from './landlord-subscription.module.js';
     LandlordService,
     LeaseTerminationService,
     TenantLeaseOnboardingService,
+    DocuSignService,
     TenantMaintenanceService,
     TenantPortalService,
     LandlordPermissionsGuard,

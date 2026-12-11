@@ -7,7 +7,7 @@ import { AppModule } from './app.module.js';
 import { RedisConnectionCheck } from './config/redis-connection-check.service.js';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   try {
     await app.get(RedisConnectionCheck).check();
   } catch (error) {

@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { TenantLeaseReviewClient } from "@/components/tenant-lease-review-client";
 
 export const metadata: Metadata = {
-  title: "Review your lease",
+  title: "Lease review",
   robots: { index: false, follow: false },
   referrer: "no-referrer",
 };
