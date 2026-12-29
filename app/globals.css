@@ -18461,7 +18461,7 @@ body:has(.tenant-portal)::-webkit-scrollbar {
 
 .landlord-content.is-property-command-center {
   padding: 20px clamp(16px, 2vw, 28px) 40px;
-  background: #f3f7fb;
+  background: #f5f7f6;
 }
 .is-property-command-center .properties-dashboard {
   gap: 18px;
@@ -18472,9 +18472,10 @@ body:has(.tenant-portal)::-webkit-scrollbar {
 }
 .is-property-command-center .property-portfolio-overview-heading h2 {
   color: #0f3324;
-  font-size: 19px;
-  font-weight: 750;
-  letter-spacing: -.025em;
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -.6px;
+  line-height: 1.2;
 }
 .is-property-command-center .property-portfolio-kpis {
   gap: 14px;
@@ -18575,9 +18576,9 @@ body:has(.tenant-portal)::-webkit-scrollbar {
   align-items: center;
   gap: 9px;
   color: #0f3324;
-  font-size: 19px;
-  font-weight: 750;
-  letter-spacing: -.025em;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -.35px;
 }
 .is-property-command-center .properties-ledger-heading h2 > svg {
   flex: 0 0 auto;
@@ -19121,11 +19122,11 @@ body:has(.tenant-portal)::-webkit-scrollbar {
   grid-template-rows: auto auto 1fr auto;
   align-items: start;
   gap: 4px 14px;
-  border-color: #e2e8f0;
-  border-radius: 16px;
-  padding: 20px;
+  border-color: #e4ebe6;
+  border-radius: 14px;
+  padding: 18px 20px;
   background: #fff;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, .035);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .04), 0 6px 16px rgba(16, 24, 40, .025);
 }
 .is-property-command-center .property-portfolio-kpi-heading {
   display: contents;
@@ -19369,11 +19370,12 @@ body:has(.tenant-portal)::-webkit-scrollbar {
 
 .properties-github-table-panel {
   min-width: 0;
-  border: 0;
-  border-radius: 0;
+  overflow: hidden;
+  border: 1px solid #e4ebe6;
+  border-radius: 14px;
   padding: 0;
   background: #fff;
-  box-shadow: none;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .04), 0 8px 20px rgba(16, 24, 40, .025);
 }
 .properties-github-table-panel .properties-ledger-heading {
   display: flex;
@@ -19475,16 +19477,16 @@ body:has(.tenant-portal)::-webkit-scrollbar {
 .landlord-content.is-property-command-center .landlord-section.is-properties-section .properties-github-table thead th {
   height: auto;
   border: 0 !important;
-  border-bottom: 1px solid #263c57 !important;
+  border-bottom: 1px solid #e7ece8 !important;
   border-radius: 0 !important;
-  padding: 10px 8px !important;
-  background: #263c57 !important;
-  color: #fff !important;
-  font-size: 12px !important;
-  font-weight: 750 !important;
-  letter-spacing: .055em !important;
+  padding: 11px 10px !important;
+  background: #f7f9f8 !important;
+  color: #53635a !important;
+  font-size: 11.5px !important;
+  font-weight: 650 !important;
+  letter-spacing: 0 !important;
   line-height: 1.3;
-  text-transform: uppercase;
+  text-transform: none;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -19522,10 +19524,10 @@ body:has(.tenant-portal)::-webkit-scrollbar {
   min-height: 0;
   border: 0 !important;
   border-bottom: 1px solid #e9edf3 !important;
-  padding: 11px 8px !important;
+  padding: 13px 10px !important;
   background: #fff !important;
   color: #35445a !important;
-  font-size: 11px !important;
+  font-size: 12px !important;
   line-height: 1.4;
   vertical-align: middle;
   white-space: normal;
@@ -19560,13 +19562,13 @@ body:has(.tenant-portal)::-webkit-scrollbar {
   height: 15px;
 }
 .properties-github-table-panel .property-row-action-button {
-  min-height: 29px;
+  min-height: 33px;
   border-color: #d6deea;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 0 8px;
   background: #fff;
   color: #263d5a;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
 }
 .properties-github-table-panel .property-row-action-button.is-primary {
